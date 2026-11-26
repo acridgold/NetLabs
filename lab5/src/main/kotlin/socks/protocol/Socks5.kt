@@ -12,7 +12,6 @@ object Socks5 {
     const val ATYP_IPV6 = 0x04
 }
 
-
 enum class ReplyCode(val value: Int) {
     SUCCEEDED(0x00),
     GENERAL_FAILURE(0x01),
@@ -34,17 +33,12 @@ data class Greeting(val methods: Set<Int>)
 
 data class ConnectRequest(val destination: Destination)
 
-
 sealed interface Parsed<out T> {
-
     data object NeedMore : Parsed<Nothing>
-
 
     data class Ok<T>(val value: T, val consumed: Int) : Parsed<T>
 
-
     data object Malformed : Parsed<Nothing>
-
 
     data class Refused(val code: ReplyCode) : Parsed<Nothing>
 }

@@ -7,7 +7,6 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 
 class Socks5CodecTest {
-
     private fun bytes(vararg b: Int): ByteBuffer =
         ByteBuffer.wrap(ByteArray(b.size) { b[it].toByte() })
 
@@ -70,6 +69,14 @@ class Socks5CodecTest {
         assertEquals(
             Parsed.Refused(ReplyCode.ADDRESS_TYPE_NOT_SUPPORTED),
             Socks5Codec.parseRequest(bytes(5, 1, 0, 4)),
+        )
+    }
+
+    @Test
+    fun nonZeroReservedFieldIsMalformed() {
+        assertEquals(
+            Parsed.Malformed,
+            Socks5Codec.parseRequest(bytes(5, 1, 1, 1, 127, 0, 0, 1, 0, 80)),
         )
     }
 

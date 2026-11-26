@@ -21,6 +21,8 @@ internal class AdminServer(
     private val port: Int,
     private val proxyPort: Int,
     private val registry: ClientRegistry,
+    private val maxConnectionsPerClient: Int,
+    private val stateCacheMs: Long,
 ) {
     private class Response(val status: Int, val contentType: String, val body: ByteArray)
 
@@ -117,8 +119,6 @@ internal class AdminServer(
         }
     }
 
-    // ---- Маршруты ----
-
     private fun handle(head: String): Response {
         val lines = head.split("\r\n")
         val parts = lines[0].split(' ')
@@ -152,8 +152,10 @@ internal class AdminServer(
                     ?: return text(400, "uid required")
                 if (path == "/api/ban") {
                     val closed = registry.ban(uid) ?: return json(404, """{"ok":false,"error":"unknown client"}""")
+                    invalidateState()
                     json(200, """{"ok":true,"closed":$closed}""")
                 } else if (registry.unban(uid)) {
+                    invalidateState()
                     json(200, """{"ok":true}""")
                 } else {
                     json(404, """{"ok":false,"error":"not banned"}""")
@@ -164,9 +166,23 @@ internal class AdminServer(
         }
     }
 
+    private var stateCache = ""
+    private var stateCachedAtMs = 0L
+
     private fun stateJson(): String {
         val now = System.currentTimeMillis()
-        return Json.state(now, (now - startedMs) / 1000, proxyPort, registry.snapshot(), addresses(now))
+        if (now - stateCachedAtMs < stateCacheMs) return stateCache
+        val json = Json.state(
+            now, (now - startedMs) / 1000, proxyPort,
+            registry.snapshot(maxConnectionsPerClient), addresses(now),
+        )
+        stateCache = json
+        stateCachedAtMs = now
+        return json
+    }
+
+    private fun invalidateState() {
+        stateCachedAtMs = 0L
     }
 
     private var addressesCache: List<LocalAddress> = emptyList()

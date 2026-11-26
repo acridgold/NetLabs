@@ -5,9 +5,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 
-
 object Socks5Codec {
-
     fun parseGreeting(buf: ByteBuffer): Parsed<Greeting> {
         val base = buf.position()
         val avail = buf.remaining()
@@ -25,6 +23,7 @@ object Socks5Codec {
         val avail = buf.remaining()
         if (avail < 4) return Parsed.NeedMore
         if (u(buf, base) != Socks5.VERSION) return Parsed.Malformed
+        if (u(buf, base + 2) != 0x00) return Parsed.Malformed
         if (u(buf, base + 1) != Socks5.CMD_CONNECT) return Parsed.Refused(ReplyCode.COMMAND_NOT_SUPPORTED)
 
         val atyp = u(buf, base + 3)
@@ -36,7 +35,8 @@ object Socks5Codec {
                 if (len == 0) return Parsed.Refused(ReplyCode.GENERAL_FAILURE)
                 4 + 1 + len + 2
             }
-            else -> return Parsed.Refused(ReplyCode.ADDRESS_TYPE_NOT_SUPPORTED) // в т.ч. IPv6
+
+            else -> return Parsed.Refused(ReplyCode.ADDRESS_TYPE_NOT_SUPPORTED)
         }
         if (avail < total) return Parsed.NeedMore
 
@@ -47,6 +47,7 @@ object Socks5Codec {
         } else {
             val len = u(buf, base + 4)
             val host = ByteArray(len) { buf.get(base + 5 + it) }.toString(Charsets.US_ASCII)
+
             parseIpv4Literal(host)?.let { Destination.Ip(it, port) } ?: Destination.Domain(host, port)
         }
         return Parsed.Ok(ConnectRequest(destination), total)
@@ -54,7 +55,6 @@ object Socks5Codec {
 
     fun methodSelection(method: Int): ByteArray =
         byteArrayOf(Socks5.VERSION.toByte(), method.toByte())
-
 
     fun reply(code: ReplyCode, bound: InetSocketAddress? = null): ByteArray {
         val ip = (bound?.address as? Inet4Address)?.address ?: ByteArray(4)

@@ -1,46 +1,36 @@
 package socks.proxy
 
 import socks.eventloop.ChannelHandler
-import socks.protocol.Destination
-import socks.protocol.Parsed
-import socks.protocol.ReplyCode
-import socks.protocol.Socks5
-import socks.protocol.Socks5Codec
+import socks.protocol.*
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.SelectionKey
 import java.nio.channels.SocketChannel
 
-
 internal class ClientHandshake(
     private val channel: SocketChannel,
     private val key: SelectionKey,
     private val listener: Listener,
 ) : ChannelHandler {
-
     interface Listener {
-
         fun onRequest(destination: Destination)
-
 
         fun onFinished()
     }
-
 
     class Handover(val toClient: ByteArray, val leftover: ByteArray)
 
     private enum class Phase { GREETING, REQUEST, AWAITING_TARGET, REPLYING_ERROR }
 
     private var phase = Phase.GREETING
-    private val input: ByteBuffer = ByteBuffer.allocate(BUF_SIZE)   // режим записи
-    private val output: ByteBuffer = ByteBuffer.allocate(BUF_SIZE)  // режим записи
+    private val input: ByteBuffer = ByteBuffer.allocate(BUF_SIZE)
+    private val output: ByteBuffer = ByteBuffer.allocate(BUF_SIZE)
 
     fun start() {
         key.attach(this)
         refresh()
     }
-
 
     fun succeeded(bound: InetSocketAddress?): Handover {
         output.put(Socks5Codec.reply(ReplyCode.SUCCEEDED, bound))
@@ -65,13 +55,13 @@ internal class ClientHandshake(
     override fun onError(cause: Exception) = listener.onFinished()
 
     private fun read() {
-        if (phase != Phase.GREETING && phase != Phase.REQUEST) return
+        if (phase == Phase.REPLYING_ERROR) return
         val n = channel.read(input)
         if (n < 0) {
             listener.onFinished()
             return
         }
-        if (n > 0) process()
+        if (n > 0 && (phase == Phase.GREETING || phase == Phase.REQUEST)) process()
     }
 
     private fun process() {
@@ -83,6 +73,7 @@ internal class ClientHandshake(
                         listener.onFinished()
                         return
                     }
+
                     is Parsed.Ok -> {
                         consume(r.consumed)
                         if (Socks5.METHOD_NO_AUTH in r.value.methods) {
@@ -102,10 +93,12 @@ internal class ClientHandshake(
                         listener.onFinished()
                         return
                     }
+
                     is Parsed.Refused -> {
                         queueError(r.code)
                         return
                     }
+
                     is Parsed.Ok -> {
                         consume(r.consumed)
                         phase = Phase.AWAITING_TARGET
@@ -118,7 +111,6 @@ internal class ClientHandshake(
             }
         }
     }
-
 
     private fun view(): ByteBuffer = input.duplicate().flip()
 
@@ -152,14 +144,14 @@ internal class ClientHandshake(
         }
     }
 
-
     private fun refresh() {
         if (!key.isValid) return
         val write = if (output.position() > 0) SelectionKey.OP_WRITE else 0
         val ops = when (phase) {
             Phase.GREETING, Phase.REQUEST ->
                 (if (input.hasRemaining()) SelectionKey.OP_READ else 0) or write
-            Phase.AWAITING_TARGET -> write
+
+            Phase.AWAITING_TARGET -> (if (input.hasRemaining()) SelectionKey.OP_READ else 0) or write
             Phase.REPLYING_ERROR -> {
                 if (write == 0) {
                     listener.onFinished()

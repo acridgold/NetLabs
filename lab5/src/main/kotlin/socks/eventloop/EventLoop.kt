@@ -5,14 +5,11 @@ import java.nio.channels.SelectableChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 
-
 interface ChannelHandler {
     fun onReady(key: SelectionKey)
 
-
     fun onError(cause: Exception) {}
 }
-
 
 class EventLoop : AutoCloseable {
     private val selector: Selector = Selector.open()

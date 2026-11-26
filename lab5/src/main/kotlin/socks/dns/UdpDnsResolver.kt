@@ -14,14 +14,12 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import kotlin.random.Random
 
-
 class UdpDnsResolver(
     private val loop: EventLoop,
     private val server: InetSocketAddress,
     private val attemptTimeoutMs: Long,
     private val maxAttempts: Int,
 ) : Resolver, ChannelHandler {
-
     private val channel: DatagramChannel = DatagramChannel.open()
     private val recvBuf: ByteBuffer = ByteBuffer.allocate(4096)
     private val pending = HashMap<Int, Query>()
@@ -76,7 +74,8 @@ class UdpDnsResolver(
     override fun onReady(key: SelectionKey) {
         for (i in 0 until MAX_DATAGRAMS_PER_TICK) {
             recvBuf.clear()
-            channel.receive(recvBuf) ?: return
+            val from = channel.receive(recvBuf) ?: return
+            if (from != server) continue
             recvBuf.flip()
             val bytes = ByteArray(recvBuf.remaining())
             recvBuf.get(bytes)

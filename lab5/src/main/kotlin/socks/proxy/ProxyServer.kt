@@ -12,11 +12,9 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.channels.SocketChannel
 
-
 class ProxyServer(private val config: ProxyConfig) {
-
     private val loop = EventLoop()
-    private val registry = ClientRegistry()
+    private val registry = ClientRegistry(config.clientIdleTtlMs)
     private val resolver = UdpDnsResolver(
         loop, config.dnsServer, config.dnsAttemptTimeoutMs, config.dnsMaxAttempts,
     )
@@ -25,10 +23,10 @@ class ProxyServer(private val config: ProxyConfig) {
     )
     private val sessions = HashSet<Session>()
 
-
     fun run() {
         val acceptor = Acceptor(loop, config.listenPort, ::accept)
         val admin = startAdmin()
+        scheduleRegistryCleanup()
         try {
             loop.run()
         } finally {
@@ -41,10 +39,20 @@ class ProxyServer(private val config: ProxyConfig) {
 
     fun stop() = loop.stop()
 
+    private fun scheduleRegistryCleanup() {
+        loop.schedule(config.registryCleanupIntervalMs) {
+            registry.prune()
+            scheduleRegistryCleanup()
+        }
+    }
+
     private fun startAdmin(): AdminServer? {
         val port = config.uiPort ?: return null
         return try {
-            AdminServer(loop, port, config.listenPort, registry).also { it.start() }
+            AdminServer(
+                loop, port, config.listenPort, registry,
+                config.panelMaxConnectionsPerClient, config.panelStateCacheMs,
+            ).also { it.start() }
         } catch (e: IOException) {
             Log.warn("Админ-панель не запущена (порт $port): $e")
             null

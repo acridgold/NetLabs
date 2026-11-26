@@ -11,13 +11,11 @@ import java.nio.channels.SelectionKey
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 
-
 internal class Acceptor(
     loop: EventLoop,
     port: Int,
     private val onAccept: (SocketChannel) -> Unit,
 ) : ChannelHandler {
-
     private val server: ServerSocketChannel = ServerSocketChannel.open()
 
     init {

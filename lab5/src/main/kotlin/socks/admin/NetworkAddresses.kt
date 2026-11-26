@@ -7,7 +7,6 @@ import java.net.SocketException
 internal data class LocalAddress(val iface: String, val ip: String)
 
 internal object NetworkAddresses {
-
     fun list(): List<LocalAddress> {
         val ifaces = try {
             NetworkInterface.getNetworkInterfaces()
@@ -35,6 +34,7 @@ internal object NetworkAddresses {
         name.startsWith("wl") || name.startsWith("en") || name.startsWith("eth") -> 0
         name.startsWith("docker") || name.startsWith("br-") || name.startsWith("veth") ||
                 name.startsWith("virbr") -> 2
+
         else -> 1
     }
 }

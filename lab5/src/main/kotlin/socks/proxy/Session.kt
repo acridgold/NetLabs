@@ -29,14 +29,12 @@ internal class SessionContext(
     val registry: ClientRegistry,
 )
 
-
 internal class Session(
     private val ctx: SessionContext,
     private val client: SocketChannel,
     override val uid: String,
     private val onClosed: (Session) -> Unit,
 ) : ClientHandshake.Listener, TrackedConnection {
-
     private lateinit var clientKey: SelectionKey
     private lateinit var handshake: ClientHandshake
     private var remote: SocketChannel? = null
@@ -57,7 +55,6 @@ internal class Session(
     override val bytesUp: Long get() = relay?.bytesToRemote ?: 0L
     override val bytesDown: Long get() = relay?.bytesToClient ?: 0L
 
-
     override fun kill() {
         killedByBan = true
         close()
@@ -74,8 +71,6 @@ internal class Session(
         timer = ctx.loop.schedule(ctx.config.handshakeTimeoutMs) { close() }
         handshake.start()
     }
-
-    // ---- ClientHandshake.Listener ----
 
     override fun onRequest(destination: Destination) {
         timer?.cancel()
@@ -98,8 +93,6 @@ internal class Session(
     }
 
     override fun onFinished() = close()
-
-    // ---- Фазы ----
 
     private fun connect(address: InetSocketAddress) {
         pendingOp = ctx.connector.connect(address) { result ->

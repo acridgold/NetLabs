@@ -3,7 +3,6 @@ package socks.admin
 import socks.clients.ClientView
 
 internal object Json {
-
     fun str(s: String): String {
         val sb = StringBuilder(s.length + 2)
         sb.append('"')
@@ -45,6 +44,7 @@ internal object Json {
                 .append(",\"blocked\":").append(c.blockedAttempts)
                 .append(",\"up\":").append(c.bytesUp)
                 .append(",\"down\":").append(c.bytesDown)
+                .append(",\"more\":").append(c.hiddenConnections)
                 .append(",\"conns\":[")
             c.connections.forEachIndexed { j, k ->
                 if (j > 0) sb.append(',')

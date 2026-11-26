@@ -8,7 +8,6 @@ sealed interface ResolveResult {
     data class Failed(val reason: String) : ResolveResult
 }
 
-
 interface Resolver {
     fun resolve(host: String, onResult: (ResolveResult) -> Unit): Cancellable
 }

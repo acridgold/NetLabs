@@ -7,7 +7,6 @@ import java.nio.channels.CancelledKeyException
 import java.nio.channels.SelectionKey
 import java.nio.channels.SocketChannel
 
-
 internal class Relay(
     clientChannel: SocketChannel,
     clientKey: SelectionKey,
@@ -23,6 +22,14 @@ internal class Relay(
         var sourceEof = false
         var sinkShut = false
         var transferred = 0L
+        var uncounted = 0
+
+        fun account(written: Int) {
+            if (written <= 0) return
+            val skipped = minOf(written, uncounted)
+            uncounted -= skipped
+            transferred += written - skipped
+        }
     }
 
     private val up = Pipe(bufferSize)
@@ -31,13 +38,13 @@ internal class Relay(
     private val remote = Side(remoteChannel, remoteKey, readPipe = down, writePipe = up)
     private var finished = false
 
-
     val bytesToRemote: Long get() = up.transferred
     val bytesToClient: Long get() = down.transferred
 
     init {
         up.buffer.put(initialToRemote)
         down.buffer.put(initialToClient)
+        down.uncounted = initialToClient.size
         client.peer = remote
         remote.peer = client
     }
@@ -75,10 +82,7 @@ internal class Relay(
         private fun read() {
             val n = channel.read(readPipe.buffer)
             if (n < 0) readPipe.sourceEof = true
-            else if (n > 0) {
-                readPipe.transferred += n
-                peer.flush()
-            }
+            else if (n > 0) peer.flush()
         }
 
         fun flush() {
@@ -86,12 +90,11 @@ internal class Relay(
             if (b.position() == 0) return
             b.flip()
             try {
-                channel.write(b)
+                writePipe.account(channel.write(b))
             } finally {
                 b.compact()
             }
         }
-
 
         fun updateInterest() {
             var ops = 0

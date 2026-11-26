@@ -2,14 +2,12 @@ package socks.clients
 
 import socks.util.Log
 
-
 interface TrackedConnection {
     val id: Long
     val uid: String
     val clientAddr: String
     val target: String
     val startedAtMs: Long
-
     val bytesUp: Long
     val bytesDown: Long
 
@@ -34,10 +32,13 @@ data class ClientView(
     val bytesUp: Long,
     val bytesDown: Long,
     val connections: List<ConnectionView>,
+    val hiddenConnections: Int = 0,
 )
 
-class ClientRegistry {
-
+class ClientRegistry(
+    private val idleTtlMs: Long = DEFAULT_IDLE_TTL_MS,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
     private class Record(val uid: String) {
         val connections = LinkedHashSet<TrackedConnection>()
         var banned = false
@@ -57,7 +58,7 @@ class ClientRegistry {
         val rec = clients.getOrPut(c.uid) { Record(c.uid) }
         rec.connections.add(c)
         rec.totalConnections++
-        rec.lastSeenMs = System.currentTimeMillis()
+        rec.lastSeenMs = clock()
     }
 
     fun unregister(c: TrackedConnection) {
@@ -65,14 +66,14 @@ class ClientRegistry {
         if (rec.connections.remove(c)) {
             rec.closedUp += c.bytesUp
             rec.closedDown += c.bytesDown
-            rec.lastSeenMs = System.currentTimeMillis()
+            rec.lastSeenMs = clock()
         }
     }
 
     fun onBlocked(uid: String) {
         val rec = clients[uid] ?: return
         rec.blockedAttempts++
-        val now = System.currentTimeMillis()
+        val now = clock()
         if (now - rec.lastBlockedLogMs >= BLOCKED_LOG_INTERVAL_MS) {
             rec.lastBlockedLogMs = now
             Log.access("$uid BLOCKED: клиент забанен (отклонено подключений: ${rec.blockedAttempts})")
@@ -82,7 +83,7 @@ class ClientRegistry {
     fun ban(uid: String): Int? {
         val rec = clients[uid] ?: return null
         rec.banned = true
-        val victims = rec.connections.toList() // kill() меняет исходное множество
+        val victims = rec.connections.toList()
         Log.ban(uid, victims.size)
         victims.forEach { it.kill() }
         return victims.size
@@ -96,28 +97,38 @@ class ClientRegistry {
         return true
     }
 
-    fun snapshot(): List<ClientView> {
-        val now = System.currentTimeMillis()
-        clients.values.removeIf { !it.banned && it.connections.isEmpty() && now - it.lastSeenMs > IDLE_PRUNE_MS }
-        return clients.values.map { r ->
-            val conns = r.connections.map {
-                ConnectionView(it.id, it.clientAddr, it.target, it.startedAtMs, it.bytesUp, it.bytesDown)
+    fun prune() {
+        val now = clock()
+        clients.values.removeIf { !it.banned && it.connections.isEmpty() && now - it.lastSeenMs > idleTtlMs }
+    }
+
+    fun snapshot(maxConnectionsPerClient: Int = Int.MAX_VALUE): List<ClientView> =
+        clients.values.map { r ->
+            var up = r.closedUp
+            var down = r.closedDown
+            val shown = ArrayList<ConnectionView>(minOf(r.connections.size, maxConnectionsPerClient))
+            for (c in r.connections) {
+                up += c.bytesUp
+                down += c.bytesDown
+                if (shown.size < maxConnectionsPerClient) {
+                    shown.add(ConnectionView(c.id, c.clientAddr, c.target, c.startedAtMs, c.bytesUp, c.bytesDown))
+                }
             }
             ClientView(
                 uid = r.uid,
                 banned = r.banned,
-                activeConnections = conns.size,
+                activeConnections = r.connections.size,
                 totalConnections = r.totalConnections,
                 blockedAttempts = r.blockedAttempts,
-                bytesUp = r.closedUp + conns.sumOf { it.bytesUp },
-                bytesDown = r.closedDown + conns.sumOf { it.bytesDown },
-                connections = conns,
+                bytesUp = up,
+                bytesDown = down,
+                connections = shown,
+                hiddenConnections = r.connections.size - shown.size,
             )
         }
-    }
 
     private companion object {
         const val BLOCKED_LOG_INTERVAL_MS = 5_000L
-        const val IDLE_PRUNE_MS = 30 * 60 * 1000L
+        const val DEFAULT_IDLE_TTL_MS = 30 * 60 * 1000L
     }
 }

@@ -15,15 +15,12 @@ import java.nio.channels.SelectionKey
 import java.nio.channels.SocketChannel
 
 sealed interface ConnectResult {
-
     class Connected(val channel: SocketChannel, val key: SelectionKey) : ConnectResult
 
     class Failed(val code: ReplyCode, val reason: String) : ConnectResult
 }
 
-
 class Connector(private val loop: EventLoop, private val timeoutMs: Long) {
-
     fun connect(address: InetSocketAddress, onResult: (ConnectResult) -> Unit): Cancellable =
         Attempt(address, onResult).also { it.start() }
 
@@ -31,7 +28,6 @@ class Connector(private val loop: EventLoop, private val timeoutMs: Long) {
         private val address: InetSocketAddress,
         private val onResult: (ConnectResult) -> Unit,
     ) : ChannelHandler, Cancellable {
-
         private val channel: SocketChannel = SocketChannel.open()
         private var key: SelectionKey? = null
         private var timer: Timer? = null

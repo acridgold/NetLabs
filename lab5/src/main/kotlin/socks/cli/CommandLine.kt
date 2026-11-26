@@ -8,16 +8,17 @@ import java.net.InetSocketAddress
 import kotlin.system.exitProcess
 
 object CommandLine {
-
     fun parse(args: Array<String>): ProxyConfig {
-        var uiPort: Int? = ProxyConfig.DEFAULT_UI_PORT
+        var explicitUiPort: Int? = null
+        var uiDisabled = false
         val positional = ArrayList<String>()
         for (a in args) {
             when {
-                a == "--no-ui" -> uiPort = null
+                a == "--no-ui" -> uiDisabled = true
                 a.startsWith("--ui-port=") ->
-                    uiPort = a.removePrefix("--ui-port=").toIntOrNull()?.takeIf { it in 1..65535 }
+                    explicitUiPort = a.removePrefix("--ui-port=").toIntOrNull()?.takeIf { it in 1..65535 }
                         ?: usage("Некорректный порт панели: $a")
+
                 a.startsWith("--") -> usage("Неизвестная опция: $a")
                 else -> positional.add(a)
             }
@@ -26,6 +27,13 @@ object CommandLine {
 
         val port = positional[0].toIntOrNull()?.takeIf { it in 1..65535 }
             ?: usage("Некорректный порт: ${positional[0]}")
+
+        val uiPort = when {
+            uiDisabled -> null
+            explicitUiPort != null -> explicitUiPort
+            port == ProxyConfig.DEFAULT_UI_PORT -> ProxyConfig.FALLBACK_UI_PORT
+            else -> ProxyConfig.DEFAULT_UI_PORT
+        }
         if (uiPort == port) usage("Порт панели совпадает с портом прокси")
 
         val dns = if (positional.size == 2) parseResolver(positional[1]) else systemResolver()
@@ -56,7 +64,7 @@ object CommandLine {
     private fun systemResolver(): InetSocketAddress {
         val servers = ResolverConfig.getCurrentConfig().servers()
         val pick = servers.firstOrNull { it.address is Inet4Address } ?: servers.firstOrNull()
-            ?: usage("Не удалось определить системный DNS-резолвер, укажите его вторым аргументом")
+        ?: usage("Не удалось определить системный DNS-резолвер, укажите его вторым аргументом")
         return InetSocketAddress(pick.address, 53)
     }
 }

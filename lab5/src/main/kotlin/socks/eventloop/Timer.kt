@@ -1,9 +1,8 @@
 package socks.eventloop
 
 import socks.util.Log
-import java.util.PriorityQueue
+import java.util.*
 import kotlin.math.max
-
 
 fun interface Cancellable {
     fun cancel()
@@ -13,7 +12,6 @@ class Timer internal constructor(internal val deadlineMs: Long, action: () -> Un
     internal var action: (() -> Unit)? = action
 
     val isActive: Boolean get() = action != null
-
 
     override fun cancel() {
         action = null
@@ -26,7 +24,6 @@ internal class TimerQueue {
     fun add(timer: Timer) {
         queue.add(timer)
     }
-
 
     fun nextTimeoutMs(nowMs: Long): Long {
         while (true) {

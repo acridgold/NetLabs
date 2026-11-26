@@ -7,7 +7,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ClientRegistryTest {
-
     private class FakeConn(
         override val id: Long,
         override val uid: String,
@@ -57,7 +56,7 @@ class ClientRegistryTest {
         r.ban("10.0.0.1")
         assertTrue(r.unban("10.0.0.1"))
         assertFalse(r.isBanned("10.0.0.1"))
-        assertFalse(r.unban("10.0.0.1")) // уже разбанен
+        assertFalse(r.unban("10.0.0.1"))
     }
 
     @Test
@@ -74,5 +73,43 @@ class ClientRegistryTest {
         assertEquals(202L, view.bytesDown)
         assertEquals(1, view.activeConnections)
         assertEquals(2L, view.totalConnections)
+    }
+
+    @Test
+    fun idleClientsArePrunedWithoutSnapshot() {
+        var now = 0L
+        val r = ClientRegistry(idleTtlMs = 1000, clock = { now })
+        val a = FakeConn(1, "10.0.0.1", r)
+        val banned = FakeConn(2, "10.0.0.2", r)
+        r.register(a)
+        r.register(banned)
+        r.ban("10.0.0.2")
+        r.unregister(a)
+        now = 5000
+        r.prune()
+        val uids = r.snapshot().map { it.uid }
+        assertEquals(listOf("10.0.0.2"), uids)
+    }
+
+    @Test
+    fun activeClientsAreNotPruned() {
+        var now = 0L
+        val r = ClientRegistry(idleTtlMs = 1000, clock = { now })
+        r.register(FakeConn(1, "10.0.0.1", r))
+        now = 5000
+        r.prune()
+        assertEquals(1, r.snapshot().size)
+    }
+
+    @Test
+    fun snapshotLimitsListedConnectionsButKeepsTotals() {
+        val r = ClientRegistry()
+        repeat(5) { r.register(FakeConn(it.toLong(), "10.0.0.1", r, up = 10, down = 20)) }
+        val view = r.snapshot(maxConnectionsPerClient = 2).single()
+        assertEquals(5, view.activeConnections)
+        assertEquals(2, view.connections.size)
+        assertEquals(3, view.hiddenConnections)
+        assertEquals(50L, view.bytesUp)
+        assertEquals(100L, view.bytesDown)
     }
 }
