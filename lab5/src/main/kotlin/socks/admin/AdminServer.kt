@@ -1,6 +1,7 @@
 package socks.admin
 
 import socks.clients.ClientRegistry
+import socks.clients.SnapshotLimits
 import socks.eventloop.ChannelHandler
 import socks.eventloop.EventLoop
 import socks.eventloop.Timer
@@ -21,7 +22,7 @@ internal class AdminServer(
     private val port: Int,
     private val proxyPort: Int,
     private val registry: ClientRegistry,
-    private val maxConnectionsPerClient: Int,
+    private val limits: SnapshotLimits,
     private val stateCacheMs: Long,
 ) {
     private class Response(val status: Int, val contentType: String, val body: ByteArray)
@@ -174,7 +175,7 @@ internal class AdminServer(
         if (now - stateCachedAtMs < stateCacheMs) return stateCache
         val json = Json.state(
             now, (now - startedMs) / 1000, proxyPort,
-            registry.snapshot(maxConnectionsPerClient), addresses(now),
+            registry.snapshot(limits), addresses(now),
         )
         stateCache = json
         stateCachedAtMs = now

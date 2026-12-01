@@ -1,7 +1,11 @@
 package socks.proxy
 
 import socks.eventloop.ChannelHandler
-import socks.protocol.*
+import socks.protocol.Destination
+import socks.protocol.Parsed
+import socks.protocol.ReplyCode
+import socks.protocol.Socks5
+import socks.protocol.Socks5Codec
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
@@ -19,11 +23,12 @@ internal class ClientHandshake(
         fun onFinished()
     }
 
-    class Handover(val toClient: ByteArray, val leftover: ByteArray)
+    class Handover(val toClient: ByteArray, val leftover: ByteArray, val clientEof: Boolean)
 
     private enum class Phase { GREETING, REQUEST, AWAITING_TARGET, REPLYING_ERROR }
 
     private var phase = Phase.GREETING
+    private var clientEof = false
     private val input: ByteBuffer = ByteBuffer.allocate(BUF_SIZE)
     private val output: ByteBuffer = ByteBuffer.allocate(BUF_SIZE)
 
@@ -38,7 +43,7 @@ internal class ClientHandshake(
         val toClient = ByteArray(output.remaining()).also { output.get(it) }
         input.flip()
         val leftover = ByteArray(input.remaining()).also { input.get(it) }
-        return Handover(toClient, leftover)
+        return Handover(toClient, leftover, clientEof)
     }
 
     fun failed(code: ReplyCode) {
@@ -58,7 +63,7 @@ internal class ClientHandshake(
         if (phase == Phase.REPLYING_ERROR) return
         val n = channel.read(input)
         if (n < 0) {
-            listener.onFinished()
+            if (phase == Phase.AWAITING_TARGET) clientEof = true else listener.onFinished()
             return
         }
         if (n > 0 && (phase == Phase.GREETING || phase == Phase.REQUEST)) process()
@@ -73,7 +78,6 @@ internal class ClientHandshake(
                         listener.onFinished()
                         return
                     }
-
                     is Parsed.Ok -> {
                         consume(r.consumed)
                         if (Socks5.METHOD_NO_AUTH in r.value.methods) {
@@ -93,12 +97,10 @@ internal class ClientHandshake(
                         listener.onFinished()
                         return
                     }
-
                     is Parsed.Refused -> {
                         queueError(r.code)
                         return
                     }
-
                     is Parsed.Ok -> {
                         consume(r.consumed)
                         phase = Phase.AWAITING_TARGET
@@ -150,8 +152,7 @@ internal class ClientHandshake(
         val ops = when (phase) {
             Phase.GREETING, Phase.REQUEST ->
                 (if (input.hasRemaining()) SelectionKey.OP_READ else 0) or write
-
-            Phase.AWAITING_TARGET -> (if (input.hasRemaining()) SelectionKey.OP_READ else 0) or write
+            Phase.AWAITING_TARGET -> (if (!clientEof && input.hasRemaining()) SelectionKey.OP_READ else 0) or write
             Phase.REPLYING_ERROR -> {
                 if (write == 0) {
                     listener.onFinished()

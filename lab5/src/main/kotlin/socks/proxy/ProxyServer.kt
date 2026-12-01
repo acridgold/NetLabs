@@ -2,6 +2,7 @@ package socks.proxy
 
 import socks.admin.AdminServer
 import socks.clients.ClientRegistry
+import socks.clients.SnapshotLimits
 import socks.config.ProxyConfig
 import socks.dns.UdpDnsResolver
 import socks.eventloop.EventLoop
@@ -23,6 +24,10 @@ class ProxyServer(private val config: ProxyConfig) {
     )
     private val sessions = HashSet<Session>()
 
+    init {
+        Log.bind { delay, action -> loop.schedule(delay, action) }
+    }
+
     fun run() {
         val acceptor = Acceptor(loop, config.listenPort, ::accept)
         val admin = startAdmin()
@@ -33,6 +38,7 @@ class ProxyServer(private val config: ProxyConfig) {
             acceptor.close()
             admin?.close()
             sessions.toList().forEach { it.close() }
+            Log.flush()
             loop.close()
         }
     }
@@ -51,7 +57,11 @@ class ProxyServer(private val config: ProxyConfig) {
         return try {
             AdminServer(
                 loop, port, config.listenPort, registry,
-                config.panelMaxConnectionsPerClient, config.panelStateCacheMs,
+                SnapshotLimits(
+                    config.panelMaxClients, config.panelMaxIdleClients,
+                    config.panelMaxConnectionsPerClient, config.panelMaxConnectionsTotal,
+                ),
+                config.panelStateCacheMs,
             ).also { it.start() }
         } catch (e: IOException) {
             Log.warn("Админ-панель не запущена (порт $port): $e")

@@ -1,6 +1,6 @@
 package socks.admin
 
-import socks.clients.ClientView
+import socks.clients.Snapshot
 
 internal object Json {
     fun str(s: String): String {
@@ -22,20 +22,22 @@ internal object Json {
         nowMs: Long,
         uptimeSec: Long,
         proxyPort: Int,
-        clients: List<ClientView>,
+        snapshot: Snapshot,
         addresses: List<LocalAddress> = emptyList(),
     ): String {
         val sb = StringBuilder(1024)
         sb.append("{\"now\":").append(nowMs)
             .append(",\"uptime\":").append(uptimeSec)
             .append(",\"proxyPort\":").append(proxyPort)
+            .append(",\"connections\":").append(snapshot.activeConnections)
+            .append(",\"hiddenClients\":").append(snapshot.hiddenClients)
             .append(",\"addresses\":[")
         addresses.forEachIndexed { i, a ->
             if (i > 0) sb.append(',')
             sb.append("{\"iface\":").append(str(a.iface)).append(",\"ip\":").append(str(a.ip)).append('}')
         }
         sb.append("],\"clients\":[")
-        clients.forEachIndexed { i, c ->
+        snapshot.clients.forEachIndexed { i, c ->
             if (i > 0) sb.append(',')
             sb.append("{\"uid\":").append(str(c.uid))
                 .append(",\"banned\":").append(c.banned)

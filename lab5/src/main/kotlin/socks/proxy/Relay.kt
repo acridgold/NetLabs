@@ -15,25 +15,29 @@ internal class Relay(
     bufferSize: Int,
     initialToRemote: ByteArray,
     initialToClient: ByteArray,
+    clientEof: Boolean,
+    private val onTraffic: (Long, Long) -> Unit,
     private val onFinished: () -> Unit,
 ) {
-    private class Pipe(size: Int) {
+    private class Pipe(size: Int, val isUp: Boolean) {
         val buffer: ByteBuffer = ByteBuffer.allocateDirect(size)
         var sourceEof = false
         var sinkShut = false
         var transferred = 0L
         var uncounted = 0
 
-        fun account(written: Int) {
-            if (written <= 0) return
+        fun account(written: Int): Int {
+            if (written <= 0) return 0
             val skipped = minOf(written, uncounted)
             uncounted -= skipped
-            transferred += written - skipped
+            val counted = written - skipped
+            transferred += counted
+            return counted
         }
     }
 
-    private val up = Pipe(bufferSize)
-    private val down = Pipe(bufferSize)
+    private val up = Pipe(bufferSize, true)
+    private val down = Pipe(bufferSize, false)
     private val client = Side(clientChannel, clientKey, readPipe = up, writePipe = down)
     private val remote = Side(remoteChannel, remoteKey, readPipe = down, writePipe = up)
     private var finished = false
@@ -45,6 +49,7 @@ internal class Relay(
         up.buffer.put(initialToRemote)
         down.buffer.put(initialToClient)
         down.uncounted = initialToClient.size
+        up.sourceEof = clientEof
         client.peer = remote
         remote.peer = client
     }
@@ -90,7 +95,10 @@ internal class Relay(
             if (b.position() == 0) return
             b.flip()
             try {
-                writePipe.account(channel.write(b))
+                val counted = writePipe.account(channel.write(b))
+                if (counted > 0) {
+                    if (writePipe.isUp) onTraffic(counted.toLong(), 0L) else onTraffic(0L, counted.toLong())
+                }
             } finally {
                 b.compact()
             }

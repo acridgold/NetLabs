@@ -74,7 +74,9 @@ internal class Session(
 
     override fun onRequest(destination: Destination) {
         timer?.cancel()
-        timer = null
+        timer = ctx.loop.schedule(ctx.config.targetTimeoutMs) {
+            reject(ReplyCode.HOST_UNREACHABLE, "тайм-аут установки соединения")
+        }
         targetValue = when (destination) {
             is Destination.Ip -> "${destination.address.hostAddress}:${destination.port}"
             is Destination.Domain -> "${destination.host}:${destination.port}"
@@ -95,17 +97,24 @@ internal class Session(
     override fun onFinished() = close()
 
     private fun connect(address: InetSocketAddress) {
-        pendingOp = ctx.connector.connect(address) { result ->
-            pendingOp = null
-            if (closed) return@connect
-            when (result) {
-                is ConnectResult.Connected -> startRelay(result)
-                is ConnectResult.Failed -> reject(result.code, result.reason)
+        pendingOp = try {
+            ctx.connector.connect(address) { result ->
+                pendingOp = null
+                if (closed) return@connect
+                when (result) {
+                    is ConnectResult.Connected -> startRelay(result)
+                    is ConnectResult.Failed -> reject(result.code, result.reason)
+                }
             }
+        } catch (e: Exception) {
+            reject(ReplyCode.GENERAL_FAILURE, e.toString())
+            null
         }
     }
 
     private fun startRelay(connected: ConnectResult.Connected) {
+        timer?.cancel()
+        timer = null
         remote = connected.channel
         try {
             val bound = connected.channel.localAddress as? InetSocketAddress
@@ -113,7 +122,8 @@ internal class Session(
             val handover = handshake.succeeded(bound)
             val r = Relay(
                 client, clientKey, connected.channel, connected.key,
-                ctx.config.bufferSize, handover.leftover, handover.toClient,
+                ctx.config.bufferSize, handover.leftover, handover.toClient, handover.clientEof,
+                { up, down -> ctx.registry.addTraffic(uid, up, down) },
             ) { close() }
             relay = r
             relayStartedNs = System.nanoTime()
@@ -126,6 +136,9 @@ internal class Session(
 
     private fun reject(code: ReplyCode, reason: String) {
         if (closed) return
+        timer?.cancel()
+        pendingOp?.cancel()
+        pendingOp = null
         Log.access("$clientAddr -> $target FAIL $code ($reason)")
         handshake.failed(code)
         timer = ctx.loop.schedule(ctx.config.errorReplyTimeoutMs) { close() }

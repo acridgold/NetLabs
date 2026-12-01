@@ -3,6 +3,9 @@ plugins {
     application
 }
 
+group = "ru.nsu.fit"
+version = "1.0"
+
 repositories {
     mavenCentral()
 }
@@ -21,14 +24,14 @@ kotlin {
 application {
     mainClass.set("socks.MainKt")
     applicationName = "lab5"
+    applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
 }
 
-// Аргументы программы по умолчанию для `run` (и для запуска из IDEA через Gradle).
-// Переопределить: ./gradlew run -PproxyArgs="1080 1.1.1.1:53"
 tasks.named<JavaExec>("run") {
     args = (findProperty("proxyArgs") as String?)?.split(" ") ?: listOf("1080")
 }
 
 tasks.test {
     useJUnitPlatform()
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
 }

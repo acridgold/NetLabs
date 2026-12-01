@@ -21,14 +21,20 @@ sealed interface ConnectResult {
 }
 
 class Connector(private val loop: EventLoop, private val timeoutMs: Long) {
-    fun connect(address: InetSocketAddress, onResult: (ConnectResult) -> Unit): Cancellable =
-        Attempt(address, onResult).also { it.start() }
+    fun connect(address: InetSocketAddress, onResult: (ConnectResult) -> Unit): Cancellable {
+        val channel = try {
+            SocketChannel.open()
+        } catch (e: IOException) {
+            return loop.schedule(0) { onResult(ConnectResult.Failed(mapError(e), e.toString())) }
+        }
+        return Attempt(channel, address, onResult).also { it.start() }
+    }
 
     private inner class Attempt(
+        private val channel: SocketChannel,
         private val address: InetSocketAddress,
         private val onResult: (ConnectResult) -> Unit,
     ) : ChannelHandler, Cancellable {
-        private val channel: SocketChannel = SocketChannel.open()
         private var key: SelectionKey? = null
         private var timer: Timer? = null
         private var done = false
@@ -40,7 +46,7 @@ class Connector(private val loop: EventLoop, private val timeoutMs: Long) {
                 key = loop.register(channel, SelectionKey.OP_CONNECT, this)
                 timer = loop.schedule(timeoutMs) { fail(ReplyCode.HOST_UNREACHABLE, "таймаут подключения") }
                 if (channel.connect(address)) loop.schedule(0) { complete() }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 loop.schedule(0) { fail(mapError(e), e.toString()) }
             }
         }
@@ -83,7 +89,7 @@ class Connector(private val loop: EventLoop, private val timeoutMs: Long) {
         }
     }
 
-    private fun mapError(e: IOException): ReplyCode {
+    private fun mapError(e: Throwable): ReplyCode {
         val m = e.message?.lowercase() ?: ""
         return when {
             e is NoRouteToHostException -> ReplyCode.HOST_UNREACHABLE

@@ -2,60 +2,49 @@ package socks.util
 
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.atomic.AtomicLong
 
 internal object Log {
-    private const val QUEUE_CAPACITY = 8192
-
-    private class Entry(val toStderr: Boolean, val text: String)
+    private const val RETRY_MS = 100L
 
     private val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    private val queue = ArrayBlockingQueue<Entry>(QUEUE_CAPACITY)
-    private val dropped = AtomicLong()
     private val color = System.console()?.isTerminal == true
+    private val out = AsyncOutput(NativeFdSink.create(1) ?: StreamSink(System.out))
+    private val err = AsyncOutput(NativeFdSink.create(2) ?: StreamSink(System.err))
+    private var scheduler: ((Long, () -> Unit) -> Unit)? = null
+    private var retryScheduled = false
 
-    init {
-        val writer = Thread({ drain() }, "log-writer")
-        writer.isDaemon = true
-        writer.start()
-        Runtime.getRuntime().addShutdownHook(Thread { flushRemaining() })
+    fun bind(scheduler: (Long, () -> Unit) -> Unit) {
+        this.scheduler = scheduler
+    }
+
+    fun flush() {
+        out.drain()
+        err.drain()
     }
 
     private fun ts(): String = LocalDateTime.now().format(fmt)
 
-    private fun write(entry: Entry) {
-        if (entry.toStderr) System.err.println(entry.text) else println(entry.text)
+    private fun submit(target: AsyncOutput, text: String) {
+        target.offer(text + "\n")
+        pump()
     }
 
-    private fun drain() {
-        while (true) {
-            val entry = try {
-                queue.take()
-            } catch (_: InterruptedException) {
-                return
-            }
-            val lost = dropped.getAndSet(0)
-            if (lost > 0) System.err.println("${ts()} [WARN] потеряно записей журнала: $lost")
-            write(entry)
+    private fun pump() {
+        flush()
+        if (retryScheduled || !(out.hasPending() || err.hasPending())) return
+        val schedule = scheduler ?: return
+        retryScheduled = true
+        schedule(RETRY_MS) {
+            retryScheduled = false
+            pump()
         }
     }
 
-    private fun flushRemaining() {
-        while (true) {
-            write(queue.poll() ?: return)
-        }
-    }
+    fun access(msg: String) = submit(out, "${ts()} $msg")
 
-    private fun enqueue(toStderr: Boolean, text: String) {
-        if (!queue.offer(Entry(toStderr, text))) dropped.incrementAndGet()
-    }
+    fun info(msg: String) = submit(err, "${ts()} [INFO] $msg")
 
-    fun access(msg: String) = enqueue(false, "${ts()} $msg")
-
-    fun info(msg: String) = enqueue(true, "${ts()} [INFO] $msg")
-
-    fun warn(msg: String) = enqueue(true, "${ts()} [WARN] $msg")
+    fun warn(msg: String) = submit(err, "${ts()} [WARN] $msg")
 
     fun ban(uid: String, closedConnections: Int) {
         val text = "  ЧЕРТ ЗАБАНЕН: $uid  (закрыто соединений: $closedConnections)  "
@@ -63,7 +52,7 @@ internal object Log {
         val on = if (color) "\u001B[1;97;41m" else ""
         val off = if (color) "\u001B[0m" else ""
         val t = ts()
-        enqueue(false, "$t $on$bar$off\n$t $on!$text!$off\n$t $on$bar$off")
+        submit(out, "$t $on$bar$off\n$t $on!$text!$off\n$t $on$bar$off")
     }
 
     fun unban(uid: String) = access("РАЗБАНЕН: $uid")

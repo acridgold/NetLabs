@@ -60,15 +60,17 @@ class ClientRegistryTest {
     }
 
     @Test
-    fun trafficOfClosedAndActiveConnectionsIsSummed() {
+    fun trafficIsAccumulatedIncrementally() {
         val r = ClientRegistry()
-        val a = FakeConn(1, "10.0.0.1", r, up = 100, down = 200)
-        val b = FakeConn(2, "10.0.0.1", r, up = 1, down = 2)
+        val a = FakeConn(1, "10.0.0.1", r)
+        val b = FakeConn(2, "10.0.0.1", r)
         r.register(a)
         r.register(b)
+        r.addTraffic("10.0.0.1", 100, 200)
+        r.addTraffic("10.0.0.1", 1, 2)
         r.unregister(a)
 
-        val view = r.snapshot().single()
+        val view = r.snapshot().clients.single()
         assertEquals(101L, view.bytesUp)
         assertEquals(202L, view.bytesDown)
         assertEquals(1, view.activeConnections)
@@ -87,8 +89,8 @@ class ClientRegistryTest {
         r.unregister(a)
         now = 5000
         r.prune()
-        val uids = r.snapshot().map { it.uid }
-        assertEquals(listOf("10.0.0.2"), uids)
+        assertEquals(listOf("10.0.0.2"), r.snapshot().clients.map { it.uid })
+        assertEquals(0, r.snapshot().hiddenClients)
     }
 
     @Test
@@ -98,18 +100,74 @@ class ClientRegistryTest {
         r.register(FakeConn(1, "10.0.0.1", r))
         now = 5000
         r.prune()
-        assertEquals(1, r.snapshot().size)
+        assertEquals(1, r.snapshot().clients.size)
+    }
+
+    @Test
+    fun pruneRemovesOnlyExpiredIdleClientsInOrder() {
+        var now = 0L
+        val r = ClientRegistry(idleTtlMs = 1000, clock = { now })
+        val a = FakeConn(1, "10.0.0.1", r)
+        val b = FakeConn(2, "10.0.0.2", r)
+        r.register(a)
+        r.register(b)
+        now = 100
+        r.unregister(a)
+        now = 900
+        r.unregister(b)
+        now = 1500
+        r.prune()
+        assertEquals(listOf("10.0.0.2"), r.snapshot().clients.map { it.uid })
     }
 
     @Test
     fun snapshotLimitsListedConnectionsButKeepsTotals() {
         val r = ClientRegistry()
-        repeat(5) { r.register(FakeConn(it.toLong(), "10.0.0.1", r, up = 10, down = 20)) }
-        val view = r.snapshot(maxConnectionsPerClient = 2).single()
+        repeat(5) { r.register(FakeConn(it.toLong(), "10.0.0.1", r)) }
+        r.addTraffic("10.0.0.1", 50, 100)
+        val snapshot = r.snapshot(SnapshotLimits(10, 10, 2, 100))
+        val view = snapshot.clients.single()
         assertEquals(5, view.activeConnections)
         assertEquals(2, view.connections.size)
         assertEquals(3, view.hiddenConnections)
         assertEquals(50L, view.bytesUp)
         assertEquals(100L, view.bytesDown)
+        assertEquals(5, snapshot.activeConnections)
+    }
+
+    @Test
+    fun snapshotLimitsNumberOfListedClients() {
+        val r = ClientRegistry()
+        repeat(5) { r.register(FakeConn(it.toLong(), "10.0.0.$it", r)) }
+        val snapshot = r.snapshot(SnapshotLimits(2, 10, 10, 100))
+        assertEquals(2, snapshot.clients.size)
+        assertEquals(3, snapshot.hiddenClients)
+        assertEquals(5, snapshot.activeConnections)
+    }
+
+    @Test
+    fun snapshotLimitsTotalListedConnections() {
+        val r = ClientRegistry()
+        repeat(4) { r.register(FakeConn(it.toLong(), "10.0.0.1", r)) }
+        repeat(4) { r.register(FakeConn(10L + it, "10.0.0.2", r)) }
+        val snapshot = r.snapshot(SnapshotLimits(10, 10, 10, 5))
+        assertEquals(5, snapshot.clients.sumOf { it.connections.size })
+    }
+
+    @Test
+    fun bannedClientsAreAlwaysListedAndIdleAreLimited() {
+        var now = 0L
+        val r = ClientRegistry(clock = { now })
+        val conns = (1..4).map { FakeConn(it.toLong(), "10.0.0.$it", r) }
+        conns.forEach { r.register(it) }
+        r.ban("10.0.0.1")
+        now = 10
+        r.unregister(conns[1])
+        now = 20
+        r.unregister(conns[2])
+        now = 30
+        r.unregister(conns[3])
+        val uids = r.snapshot(SnapshotLimits(10, 1, 10, 100)).clients.map { it.uid }
+        assertEquals(listOf("10.0.0.1", "10.0.0.4"), uids)
     }
 }
