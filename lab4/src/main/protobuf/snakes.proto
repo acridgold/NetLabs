@@ -2,6 +2,7 @@ syntax = "proto2";
 package snakes.v2;
 option java_package = "me.ippolitov.fit.snakes.v2";
 option java_outer_classname = "SnakesProto";
+option optimize_for = LITE_RUNTIME;
 
 // Роль узла в топологии связей узлов в пределах игры
 enum NodeRole {
