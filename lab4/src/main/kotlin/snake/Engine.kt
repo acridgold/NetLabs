@@ -354,6 +354,7 @@ class Engine(
     fun leaveGame() = post { Log.i(tag, "UI: выйти из игры"); session?.leave(); afterSession() }
     fun inviteRobot() = post { session?.inviteRobot() }
     fun setAutopilot(on: Boolean) = post { session?.setAutopilot(on) }
+    fun setCheat(on: Boolean) = post { session?.setCheat(on) }
 
     private fun afterSession() {
         if (session?.finished == true) endSession()

@@ -29,7 +29,8 @@ data class GameView(
     val statusPending: Boolean,
     val canInviteRobot: Boolean,
     val robotInviting: Boolean,
-    val autopilot: Boolean
+    val autopilot: Boolean,
+    val cheat: Boolean
 )
 
 data class GameRow(

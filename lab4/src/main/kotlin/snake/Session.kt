@@ -66,6 +66,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
 
     // ---- автопилот
     private var autopilot = false
+    private var cheatMode = false
     private var nextAutoRespawnAt = 0L
     private var statusReqSilent = false
 
@@ -128,7 +129,8 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                     false,
                     false,
                     false,
-                    autopilot
+                    autopilot,
+                    cheatMode
                 )
             )
             return
@@ -164,7 +166,8 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                 statusWaiting != null,
                 role == NodeRole.MASTER && phase == Phase.ACTIVE,
                 role == NodeRole.MASTER && now() < robotInviteUntil,
-                autopilot
+                autopilot,
+                cheatMode
             )
         )
     }
@@ -1253,6 +1256,38 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         }
     }
 
+
+    fun setCheat(on: Boolean) {
+        guard("setCheat") {
+            if (cheatMode == on) return@guard
+            cheatMode = on
+            if (on) {
+                val w = world
+                if (w != null) {
+                    for (id in w.snakes.keys.toList()) {
+                        if (id == selfId) continue
+                        val s = w.snakes[id] ?: continue
+                        w.snakes[id] = Snake(id, s.cells, rightOf(s.direction))
+                    }
+                    if (role == NodeRole.MASTER && phase == Phase.ACTIVE) {
+                        bumpOrder(w)
+                        broadcastState()
+                    } else {
+                        publishView()
+                    }
+                    return@guard
+                }
+            }
+            publishView()
+        }
+    }
+
+    private fun rightOf(d: Dir): Dir = when (d) {
+        Dir.UP -> Dir.RIGHT
+        Dir.RIGHT -> Dir.DOWN
+        Dir.DOWN -> Dir.LEFT
+        Dir.LEFT -> Dir.UP
+    }
 
     private fun autopilotMasterMove(w: World) {
         val me = w.players[selfId] ?: return

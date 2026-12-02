@@ -11,6 +11,7 @@ fun multicastInterfaces(): List<NetworkInterface> {
         for (ni in all) {
             try {
                 if (!ni.isUp || !ni.supportsMulticast()) continue
+                if (ni.isLoopback || ni.isPointToPoint) continue
                 if (ni.inetAddresses.toList().none { it is Inet4Address }) continue
                 res.add(ni)
             } catch (e: SocketException) {

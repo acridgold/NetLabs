@@ -358,6 +358,7 @@ class SwingUi(defaultPlayerName: String) : UiSink {
     private val statsArea = msgArea()
     private val gameMsg = msgArea()
     private val autoBtn = StyledButton("Автопилот")
+    private val cheatBtn = StyledButton("Чит-мод")
     private val toggleBtn = StyledButton("Смотреть / прекратить играть")
     private val leaveBtn = StyledButton("Выйти из игры")
     private val robotBtn = StyledButton("Пригласить робота")
@@ -641,7 +642,7 @@ class SwingUi(defaultPlayerName: String) : UiSink {
         south.isOpaque = false
         val btns = JPanel(GridLayout(0, 1, 0, Theme.px(0.5)))
         btns.isOpaque = false
-        btns.add(autoBtn); btns.add(toggleBtn); btns.add(robotBtn); btns.add(leaveBtn)
+        btns.add(autoBtn); btns.add(cheatBtn); btns.add(toggleBtn); btns.add(robotBtn); btns.add(leaveBtn)
         south.add(btns, BorderLayout.NORTH)
         val hint = msgArea()
         hint.text = "WASD / стрелки — управление (перехват у автопилота).\nB или Пробел — вкл/выкл автопилот."
@@ -656,6 +657,7 @@ class SwingUi(defaultPlayerName: String) : UiSink {
         root.add(page, "game")
 
         autoBtn.addActionListener { engine.setAutopilot(!(lastView?.autopilot ?: false)) }
+        cheatBtn.addActionListener { engine.setCheat(!(lastView?.cheat ?: false)) }
         toggleBtn.addActionListener {
             val v = lastView ?: return@addActionListener
             if (v.selfStatus == PlayerStatus.PLAYING) engine.requestStatus(PlayerStatus.VIEWING)
@@ -731,6 +733,9 @@ class SwingUi(defaultPlayerName: String) : UiSink {
                 autoBtn.active = v.autopilot
                 autoBtn.text = if (v.autopilot) "Автопилот ВКЛ — забрать управление" else "Включить автопилот"
                 autoBtn.isEnabled = v.ready
+                cheatBtn.active = v.cheat
+                cheatBtn.text = if (v.cheat) "Чит-мод ВКЛ" else "Чит-мод"
+                cheatBtn.isEnabled = v.ready
                 toggleBtn.isEnabled = v.ready && !v.statusPending
                 toggleBtn.text = when {
                     v.statusPending -> "Ожидание ведущего…"
