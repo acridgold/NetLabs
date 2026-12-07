@@ -3,6 +3,8 @@ package snake
 import java.io.IOException
 import java.net.*
 
+private const val GAME_PORT_BASE_DEFAULT = 9200
+private const val GAME_PORT_TRIES = 20
 
 fun multicastInterfaces(): List<NetworkInterface> {
     val res = ArrayList<NetworkInterface>()
@@ -36,8 +38,33 @@ fun localIpv4Addresses(): Set<String> {
     return res
 }
 
+private fun openGameSocket(): MulticastSocket {
+    val any = InetAddress.getByName("0.0.0.0") // строго IPv4: без dual-stack сюрпризов
+    val base = Integer.getInteger("snake.game.port", GAME_PORT_BASE_DEFAULT)
+    if (base > 0) {
+        for (p in base until minOf(base + GAME_PORT_TRIES, 65536)) {
+            val s = MulticastSocket(null)
+            try {
+                s.reuseAddress = false // иначе два экземпляра смогут занять один порт, и unicast уйдёт «не туда»
+                s.bind(InetSocketAddress(any, p))
+                return s
+            } catch (e: SocketException) {
+                try {
+                    s.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        Log.w("Net", "порты $base..${base + GAME_PORT_TRIES - 1} заняты — берём случайный (файрвол может его резать!)")
+    }
+    val s = MulticastSocket(null)
+    s.reuseAddress = false
+    s.bind(InetSocketAddress(any, 0))
+    return s
+}
+
 class Transport(private val onPacket: (Endpoint, ByteArray) -> Unit) {
-    private val socket = MulticastSocket()
+    private val socket = openGameSocket()
     private val group: InetAddress = InetAddress.getByName(Const.MULTICAST_GROUP)
 
     @Volatile
@@ -49,7 +76,11 @@ class Transport(private val onPacket: (Endpoint, ByteArray) -> Unit) {
     val localPort: Int = socket.localPort
 
     init {
-        Log.i("Net", "игровой UDP-сокет открыт на порту $localPort")
+        Log.i(
+            "Net",
+            "игровой UDP-сокет открыт на ${socket.localAddress}:$localPort; адреса этой машины: ${localIpv4Addresses()}. " +
+                    "Если другие не могут присоединиться — откройте UDP $localPort во входящих (open-firewall.sh)"
+        )
         refreshInterfaces()
         thread.isDaemon = true
         thread.start()
@@ -99,6 +130,7 @@ class Transport(private val onPacket: (Endpoint, ByteArray) -> Unit) {
                     Log.t("Net", "пакет не от IPv4-адреса $a — игнор")
                     continue
                 }
+                Log.t("Net", "UDP-пакет ${pkt.length}Б от ${a.hostAddress}:${pkt.port} принят сокетом :$localPort")
                 onPacket(Endpoint(a.hostAddress, pkt.port), buf.copyOfRange(pkt.offset, pkt.offset + pkt.length))
             } catch (e: SocketException) {
                 if (!closed) Log.e("Net", "приём остановлен: $e")
@@ -136,7 +168,7 @@ class MulticastListener(private val onPacket: (Endpoint, ByteArray) -> Unit) {
         return try {
             val s = MulticastSocket(null)
             s.reuseAddress = true
-            s.bind(InetSocketAddress(Const.MULTICAST_PORT))
+            s.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), Const.MULTICAST_PORT))
             socket = s
             val t = Thread({ rxLoop(s) }, "udp-rx-multicast")
             t.isDaemon = true

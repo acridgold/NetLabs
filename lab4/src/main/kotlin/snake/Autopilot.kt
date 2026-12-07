@@ -2,13 +2,101 @@ package snake
 
 import java.util.*
 
+/** Сценарий автопилота. */
+enum class AutopilotMode(val title: String) {
+    /** Мирный: гонится за едой, чужих обходит, выживание важнее всего. */
+    EAT("Еда"),
+
+    /** Охотник: давит территорию соперников, преследует головы и ищет ходы, после которых соперник врезается. */
+    KILL("Охота");
+
+    val next: AutopilotMode get() = if (this == EAT) KILL else EAT
+}
+
+/**
+ * Память автопилота между ходами: нужна, чтобы «Охота» не ходила кругами.
+ *  - штраф за возвращение на недавно посещённые клетки;
+ *  - если змейка кружит (мало разных клеток за последние ходы) или охота длится слишком долго без добычи —
+ *    на время включается мирный режим «Еда», затем охота возобновляется.
+ */
+class AutopilotMemory {
+    private val recent = ArrayList<Coord>()
+    private var huntTurns = 0
+    private var calmLeft = 0
+    private var lastScore = Int.MIN_VALUE
+
+    fun reset() {
+        recent.clear()
+        huntTurns = 0
+        calmLeft = 0
+        lastScore = Int.MIN_VALUE
+    }
+
+    fun count(c: Coord): Int = recent.count { it == c }
+
+    fun advance(mode: AutopilotMode, head: Coord, score: Int): AutopilotMode {
+        recent.add(head)
+        if (recent.size > 30) recent.removeAt(0)
+        if (lastScore != Int.MIN_VALUE && score > lastScore) huntTurns = 0 // была добыча — терпение восстановлено
+        lastScore = score
+        if (mode != AutopilotMode.KILL) {
+            huntTurns = 0
+            calmLeft = 0
+            return mode
+        }
+        if (calmLeft > 0) {
+            calmLeft--
+            return AutopilotMode.EAT
+        }
+        val looping = recent.size >= 24 && recent.toSet().size <= 14
+        if (looping || ++huntTurns > 45) {
+            Log.i("Autopilot", "охота буксует (${if (looping) "кружим" else "долго без добычи"}) — 25 ходов едим")
+            calmLeft = 25
+            huntTurns = 0
+            recent.clear()
+            return AutopilotMode.EAT
+        }
+        return AutopilotMode.KILL
+    }
+}
 
 object Autopilot {
-    class Choice(val dir: Dir, val deathRisk: Double, val score: Double)
+    class Choice(
+        val dir: Dir,
+        val deathRisk: Double,
+        val killRate: Double,
+        val score: Double,
+        val mode: AutopilotMode = AutopilotMode.EAT
+    )
 
+    /** Веса оценки позиции для сценария. */
+    private class Weights(
+        val riskTolerance: Double, // насколько больший риск смерти готовы терпеть ради оценки
+        val squeeze: Double,       // сжатие свободной области соперников
+        val kill: Double,          // убийство в «номинальном» ходе соперников
+        val killRate: Double,      // доля вариантов ходов соперников, при которых кто-то гибнет, а мы нет
+        val scoreDelta: Double,    // очки, полученные за этот ход
+        val food: Double,          // притяжение к еде
+        val chase: Double,         // притяжение к головам соперников
+        val revisit: Double        // штраф за каждую недавнюю остановку в этой клетке
+    )
 
-    fun choose(w: World, me: Int, knownEnemyDirs: Map<Int, Dir>?, rnd: Random = Random()): Choice? {
+    private val EAT_W = Weights(1e-9, 1.5, 150.0, 100.0, 250.0, 200.0, 0.1, 1.5)
+    private val KILL_W = Weights(0.12, 4.0, 2500.0, 1500.0, 60.0, 25.0, 3.0, 6.0)
+
+    private fun weightsOf(mode: AutopilotMode) = if (mode == AutopilotMode.KILL) KILL_W else EAT_W
+
+    fun choose(
+        w: World,
+        me: Int,
+        knownEnemyDirs: Map<Int, Dir>?,
+        mode: AutopilotMode = AutopilotMode.EAT,
+        memory: AutopilotMemory = AutopilotMemory(),
+        rnd: Random = Random()
+    ): Choice? {
         val mine = w.snakes[me] ?: return null
+        val eff = memory.advance(mode, mine.head, w.players[me]?.score ?: 0)
+        val wt = weightsOf(eff)
         val enemies = w.snakes.values.filter { it.playerId != me }
         val candidates = Dir.values().filter { !w.isUTurn(mine, it) }
         if (candidates.isEmpty()) return null
@@ -24,9 +112,10 @@ object Autopilot {
         val nominalIdx = enemies.indices.map { i -> options[i].indexOf(enemies[i].direction).coerceAtLeast(0) }
         val total = options.fold(1) { a, o -> a * o.size }
 
-        var best: Choice? = null
+        val results = ArrayList<Choice>()
         for (c in candidates) {
             var deaths = 0
+            var kills = 0
             var nominalWorld: World? = null
             var nominalRep: TurnReport? = null
             for (code in 0 until total) {
@@ -44,19 +133,23 @@ object Autopilot {
                 val sim = w.copyForSim()
                 val rep = sim.step(steers)
                 if (me in rep.died) deaths++
+                else if (rep.died.any { it != me }) kills++
                 if (nominal) {
                     nominalWorld = sim
                     nominalRep = rep
                 }
             }
             val risk = deaths.toDouble() / total
-            val score = evaluate(w, nominalWorld!!, nominalRep!!, me) + rnd.nextDouble() * 0.01
-            val cur = best
-            if (cur == null || risk < cur.deathRisk - 1e-9 || (Math.abs(risk - cur.deathRisk) <= 1e-9 && score > cur.score)) {
-                best = Choice(c, risk, score)
-            }
+            val killRate = kills.toDouble() / total
+            val revisits = memory.count(w.neighbor(mine.head, c))
+            val score = evaluate(w, nominalWorld!!, nominalRep!!, me, wt) +
+                    wt.killRate * killRate - wt.revisit * revisits + rnd.nextDouble() * 0.5
+            results.add(Choice(c, risk, killRate, score, eff))
         }
-        return best
+        // сначала выживание: в пул попадают ходы, риск которых не хуже минимального + допуск сценария
+        val minRisk = results.minOf { it.deathRisk }
+        val pool = results.filter { it.deathRisk <= minRisk + wt.riskTolerance + 1e-9 }
+        return pool.maxByOrNull { it.score }
     }
 
     private fun bfs(start: Int, blocked: BooleanArray, w: Int, h: Int, queue: IntArray): IntArray {
@@ -92,7 +185,7 @@ object Autopilot {
     }
 
 
-    private fun evaluate(before: World, sim: World, rep: TurnReport, me: Int): Double {
+    private fun evaluate(before: World, sim: World, rep: TurnReport, me: Int, wt: Weights): Double {
         val s = sim.snakes[me] ?: return -1e9
         val w = sim.width
         val h = sim.height
@@ -127,11 +220,11 @@ object Autopilot {
         for (e in sim.snakes.values) {
             if (e.playerId == me) continue
             val ea = dists[e.playerId]!!.count { it >= 0 }
-            score += (150 - minOf(ea, 150)) * 1.5
+            score += (150 - minOf(ea, 150)) * wt.squeeze
         }
-        score += 500.0 * rep.died.count { it != me } // убийства
+        score += wt.kill * rep.died.count { it != me } // убийства
         val delta = (sim.players[me]?.score ?: 0) - (before.players[me]?.score ?: 0)
-        score += 120.0 * delta
+        score += wt.scoreDelta * delta
 
         var bestFood = Int.MAX_VALUE
         var weight = 0.3
@@ -147,11 +240,11 @@ object Autopilot {
             }
             weight = if (ours) 1.0 else 0.3
         }
-        if (bestFood != Int.MAX_VALUE) score += weight * 60.0 / (1 + bestFood)
+        if (bestFood != Int.MAX_VALUE) score += weight * wt.food / (1 + bestFood)
 
         val enemyHeads = sim.snakes.values.filter { it.playerId != me }.map { it.head }
         if (enemyHeads.isNotEmpty() && area > s.length + 10) {
-            score -= 0.3 * enemyHeads.minOf { torusDist(s.head, it, w, h) }
+            score -= wt.chase * enemyHeads.minOf { torusDist(s.head, it, w, h) }
         }
         return score
     }

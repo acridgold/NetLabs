@@ -355,7 +355,8 @@ class Engine(
     fun inviteRobot() = post { session?.inviteRobot() }
     fun setAutopilot(on: Boolean) = post { session?.setAutopilot(on) }
     fun setCheat(on: Boolean) = post { session?.setCheat(on) }
-
+    fun setAutopilotMode(m: AutopilotMode) = post { session?.setAutopilotMode(m) }
+    
     private fun afterSession() {
         if (session?.finished == true) endSession()
         uiDirty = true

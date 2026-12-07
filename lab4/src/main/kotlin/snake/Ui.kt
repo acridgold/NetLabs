@@ -362,6 +362,7 @@ class SwingUi(defaultPlayerName: String) : UiSink {
     private val toggleBtn = StyledButton("Смотреть / прекратить играть")
     private val leaveBtn = StyledButton("Выйти из игры")
     private val robotBtn = StyledButton("Пригласить робота")
+    private val modeBtn = StyledButton("Сценарий")
     private var inGame = false
     private var lastView: GameView? = null
     private val backdrop = Backdrop()
@@ -642,7 +643,7 @@ class SwingUi(defaultPlayerName: String) : UiSink {
         south.isOpaque = false
         val btns = JPanel(GridLayout(0, 1, 0, Theme.px(0.5)))
         btns.isOpaque = false
-        btns.add(autoBtn); btns.add(cheatBtn); btns.add(toggleBtn); btns.add(robotBtn); btns.add(leaveBtn)
+        btns.add(autoBtn); btns.add(modeBtn); btns.add(cheatBtn); btns.add(toggleBtn); btns.add(robotBtn); btns.add(leaveBtn)
         south.add(btns, BorderLayout.NORTH)
         val hint = msgArea()
         hint.text = "WASD / стрелки — управление (перехват у автопилота).\nB или Пробел — вкл/выкл автопилот."
@@ -657,6 +658,7 @@ class SwingUi(defaultPlayerName: String) : UiSink {
         root.add(page, "game")
 
         autoBtn.addActionListener { engine.setAutopilot(!(lastView?.autopilot ?: false)) }
+        modeBtn.addActionListener { lastView?.let { engine.setAutopilotMode(it.autopilotMode.next) } }
         cheatBtn.addActionListener { engine.setCheat(!(lastView?.cheat ?: false)) }
         toggleBtn.addActionListener {
             val v = lastView ?: return@addActionListener
@@ -733,6 +735,8 @@ class SwingUi(defaultPlayerName: String) : UiSink {
                 autoBtn.active = v.autopilot
                 autoBtn.text = if (v.autopilot) "Автопилот ВКЛ — забрать управление" else "Включить автопилот"
                 autoBtn.isEnabled = v.ready
+                modeBtn.text = "Сценарий: ${v.autopilotMode.title}"
+                modeBtn.isEnabled = v.ready
                 cheatBtn.active = v.cheat
                 cheatBtn.text = if (v.cheat) "Чит-мод ВКЛ" else "Чит-мод"
                 cheatBtn.isEnabled = v.ready

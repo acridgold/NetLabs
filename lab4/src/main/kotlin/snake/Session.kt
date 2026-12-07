@@ -14,6 +14,8 @@ class SessionEnv(
     val message: (String, Boolean) -> Unit
 )
 
+private const val CHEAT_FIELD = 100
+
 private class Fatal(msg: String) : Exception(msg)
 
 private class BufferedState(val src: Endpoint, val state: SnakesProto.GameState)
@@ -43,6 +45,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
     private var nextTurnAt = 0L
     private var nextAnnounceAt = 0L
     private var robotInviteUntil = 0L
+    private var nextDeputyCheckAt = 0L
 
     // ---- не ведущий
     private var master: Endpoint? = null
@@ -67,6 +70,8 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
     // ---- автопилот
     private var autopilot = false
     private var cheatMode = false
+    private var autopilotMode = AutopilotMode.EAT
+    private val autoMemory = AutopilotMemory()
     private var nextAutoRespawnAt = 0L
     private var statusReqSilent = false
 
@@ -130,7 +135,8 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                     false,
                     false,
                     autopilot,
-                    cheatMode
+                    cheatMode,
+                    autopilotMode
                 )
             )
             return
@@ -167,7 +173,8 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                 role == NodeRole.MASTER && phase == Phase.ACTIVE,
                 role == NodeRole.MASTER && now() < robotInviteUntil,
                 autopilot,
-                cheatMode
+                cheatMode,
+                autopilotMode
             )
         )
     }
@@ -206,7 +213,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             nextAnnounceAt = t
             Log.i(
                 tag,
-                "создана игра '$gameName' ($cfg) создателем '$playerName' id=1; змейка: ${w.snakes[1]!!.cells}; ${w.describe()}"
+                "создана игра '$gameName' ($cfg) создателем '$playerName' id=1; игровой порт :${env.tx.localPort}; змейка: ${w.snakes[1]!!.cells}; ${w.describe()}"
             )
             publishView()
         }
@@ -342,6 +349,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
     private fun masterOnJoin(src: Endpoint, msg: GameMessage) {
         val w = world ?: return
         val seq = msg.msgSeq
+        Log.i(tag, "получен JOIN от $src (seq=$seq, игрок '${msg.join.playerName}')")
         if (seq < 0) {
             Log.w(tag, "Join с отрицательным seq от $src — игнор")
             return
@@ -426,6 +434,30 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         commitChange("присоединился '${p.name}' #$id (${p.status})")
     }
 
+    /**
+     * Участник мог сменить IP-адрес отправителя (несколько интерфейсов/адресов у одной машины),
+     * но порт сокета остаётся тем же. Узнаём его по sender_id + порту и перепривязываем endpoint.
+     */
+    private fun rebindMember(src: Endpoint, msg: GameMessage): Player? {
+        val w = world ?: return null
+        if (!msg.hasSenderId()) return null
+        val p = w.players[msg.senderId] ?: return null
+        if (p.id == selfId) return null
+        val old = p.endpoint ?: return null
+        if (old == src) return p
+        if (old.port != src.port) return null
+        Log.w(tag, "участник #${p.id} '${p.name}' теперь пишет с адреса $src (раньше $old) — перепривязываем")
+        comms.movePending(old, src, p.id)
+        comms.dropPeer(old)
+        p.endpoint = src
+        val peer = comms.peer(src)
+        peer.id = p.id
+        peer.linkActive = true
+        peer.lastRecv = now()
+        comms.recordOrCreate(gameName, src)?.knownId = p.id
+        return p
+    }
+
     private fun masterOnMember(src: Endpoint, msg: GameMessage) {
         val w = world ?: return
         val seq = msg.msgSeq
@@ -433,35 +465,38 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             Log.w(tag, "${msg.typeCase} с отрицательным seq от $src — игнор")
             return
         }
-        val rec = comms.record(gameName, src)
-        if (rec != null) {
-            when (rec.window.classify(seq)) {
-                Verdict.DUPLICATE -> {
-                    if (rec.knownId == null || !msg.hasSenderId() || msg.senderId != rec.knownId) {
-                        Log.w(tag, "дубликат seq=$seq от $src с неверным sender_id — игнор")
-                        return
-                    }
-                    Log.d(
-                        tag,
-                        "дубликат ${msg.typeCase} seq=$seq от $src — повторяем прежний ответ, операция не выполняется"
-                    )
-                    rec.window.stored(seq)?.let { comms.resendStored(src, seq, it) }
-                    memberAt(src)?.let { comms.touchRecv(src) }
-                    return
-                }
-
-                Verdict.TOO_OLD -> {
-                    Log.d(tag, "${msg.typeCase} seq=$seq от $src ниже окна дедупликации — игнор без ответа")
-                    return
-                }
-
-                Verdict.NEW -> {}
-            }
-        }
-        val m = memberAt(src)
-        if (m == null || rec == null) {
+        val m = memberAt(src) ?: rebindMember(src, msg)
+        if (m == null) {
             Log.d(tag, "${msg.typeCase} от неизвестного endpoint $src — игнор")
             return
+        }
+        val rec = comms.record(gameName, src)
+            ?: comms.recordOrCreate(gameName, src)?.also { it.knownId = m.id }
+        if (rec == null) {
+            Log.d(tag, "${msg.typeCase} от $src: нет места под запись дедупликации — игнор")
+            return
+        }
+        when (rec.window.classify(seq)) {
+            Verdict.DUPLICATE -> {
+                if (rec.knownId == null || !msg.hasSenderId() || msg.senderId != rec.knownId) {
+                    Log.w(tag, "дубликат seq=$seq от $src с неверным sender_id — игнор")
+                    return
+                }
+                Log.d(
+                    tag,
+                    "дубликат ${msg.typeCase} seq=$seq от $src — повторяем прежний ответ, операция не выполняется"
+                )
+                rec.window.stored(seq)?.let { comms.resendStored(src, seq, it) }
+                comms.touchRecv(src)
+                return
+            }
+
+            Verdict.TOO_OLD -> {
+                Log.d(tag, "${msg.typeCase} seq=$seq от $src ниже окна дедупликации — игнор без ответа")
+                return
+            }
+
+            Verdict.NEW -> {}
         }
         if (!msg.hasSenderId() || msg.senderId != m.id) {
             Log.w(
@@ -490,6 +525,11 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
 
             TypeCase.STEER -> {
                 ack()
+                if (msg.steer.unknownFields.hasField(CHEAT_FIELD)) {
+                    Log.w(tag, "ЧИТ: #${m.id} '${m.name}' запросил разворот хвост↔голова у всех остальных змеек")
+                    masterApplyCheat(m.id)
+                    return
+                }
                 val s = w.snakes[m.id]
                 if (m.status != PlayerStatus.PLAYING || s == null) {
                     Log.d(tag, "Steer от #${m.id}, у которого нет змейки — подтверждён и проигнорирован")
@@ -586,12 +626,18 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         m.endpoint?.let { comms.dropPeer(it) }
     }
 
+    private fun deputyCandidate(w: World): Player? =
+        w.players.values
+            .filter { it.id != selfId && it.role == NodeRole.NORMAL && it.endpoint != null }
+            .minByOrNull { it.id }
+
+    private fun needsDeputy(w: World): Boolean =
+        w.players.values.none { it.role == NodeRole.DEPUTY } && deputyCandidate(w) != null
+
     private fun ensureDeputy(): Player? {
         val w = world ?: return null
         if (w.players.values.any { it.role == NodeRole.DEPUTY }) return null
-        val cand = w.players.values
-            .filter { it.id != selfId && it.role == NodeRole.NORMAL && it.endpoint != null }
-            .minByOrNull { it.id } ?: return null
+        val cand = deputyCandidate(w) ?: return null
         cand.role = NodeRole.DEPUTY
         Log.i(tag, "назначен DEPUTY: #${cand.id} '${cand.name}'")
         return cand
@@ -639,6 +685,11 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         if (dead.isNotEmpty()) {
             for (m in dead) removeMember(m, "нет сообщений более ${Const.LINK_TIMEOUT_MS} мс (тайм-аут)")
             commitChange("тайм-аут: ${dead.joinToString { "#${it.id}" }}")
+        }
+        // заместителя может не быть (он вышел, ушёл в наблюдатели и т.п.) — назначаем при первой возможности
+        if (now >= nextDeputyCheckAt) {
+            nextDeputyCheckAt = now + 1000
+            if (needsDeputy(w)) commitChange("назначение заместителя")
         }
         if (autopilot && now >= nextAutoRespawnAt && w.players[selfId]?.status == PlayerStatus.VIEWING && w.canSpawn()) {
             nextAutoRespawnAt = now + 1000
@@ -730,10 +781,18 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
     }
 
 
+    /**
+     * Заместитель объявил себя ведущим. Узнаём его по sender_id и роли DEPUTY в нашей копии состояния;
+     * совпадение IP не требуем (у машины может быть несколько адресов) — достаточно того же порта
+     * либо того же IP. Фактический адрес запоминаем.
+     */
     private fun acceptFromDeputy(src: Endpoint, msg: GameMessage): Boolean {
         val w = world ?: return false
-        val dep = w.players.values.firstOrNull { it.role == NodeRole.DEPUTY && it.endpoint == src } ?: return false
-        if (!msg.hasSenderId() || msg.senderId != dep.id) return false
+        if (!msg.hasSenderId()) return false
+        val dep = w.players[msg.senderId] ?: return false
+        if (dep.role != NodeRole.DEPUTY || dep.id == selfId) return false
+        val known = dep.endpoint
+        if (known != null && known != src && known.port != src.port && known.ip != src.ip) return false
         val ok = when (msg.typeCase) {
             TypeCase.NODE_ROLE_CHANGE ->
                 msg.nodeRoleChange.hasSenderRole() && msg.nodeRoleChange.senderRole == NodeRole.MASTER
@@ -743,18 +802,18 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         }
         if (!ok) return false
         Log.w(tag, "заместитель #${dep.id} @ $src объявил себя ведущим — переключаемся")
-        switchMaster(dep)
+        switchMaster(dep, src)
         return true
     }
 
-    private fun switchMaster(dep: Player) {
+    private fun switchMaster(dep: Player, newEp: Endpoint) {
         val w = world ?: return
         val old = master ?: return
-        val newEp = dep.endpoint ?: return
         Log.w(tag, "ведущий $old (#$masterId) заменён: новый ведущий $newEp (#${dep.id})")
         w.players.remove(masterId)
         w.snakes.remove(masterId)
         dep.role = NodeRole.MASTER
+        dep.endpoint = newEp
         comms.movePending(old, newEp, dep.id)
         comms.dropPeer(old)
         val peer = comms.peer(newEp)
@@ -875,6 +934,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                 Log.d(tag, "назначение DEPUTY с order=${n.stateOrder} устарело — подтверждено без применения")
             } else {
                 role = NodeRole.DEPUTY
+                cur?.players?.get(selfId)?.role = NodeRole.DEPUTY
                 Log.i(tag, "нас назначили DEPUTY (order=${n.stateOrder})")
                 publishView()
             }
@@ -975,7 +1035,9 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             return
         }
         world = nw
-        role = if (me.role == NodeRole.DEPUTY) NodeRole.DEPUTY else NodeRole.NORMAL
+        val newRole = if (me.role == NodeRole.DEPUTY) NodeRole.DEPUTY else NodeRole.NORMAL
+        if (newRole != role) Log.i(tag, "наша роль по состоянию #${nw.stateOrder}: $role -> $newRole")
+        role = newRole
         masterId = nw.players.values.first { it.role == NodeRole.MASTER }.id
         comms.peer(src).id = masterId
         comms.recordOrCreate(gameName, src)?.knownId = masterId
@@ -1053,7 +1115,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                     attemptStart = now
                     recovering = false
                 } else if (now - recoverStart > Const.REJOIN_SEARCH_MS) {
-                    finish("Не удалось присоединиться к игре '$gameName': ведущий не отвечает, нового анонса нет")
+                    finish("Не удалось присоединиться к игре '$gameName': ведущий не отвечает (JOIN не дошёл или не получен ACK). Проверьте файрвол на машине ведущего: UDP-порт игры должен быть открыт.")
                 }
             }
             return
@@ -1090,8 +1152,14 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             connectingTick(now)
             if (phase == Phase.DONE) return
         }
-        val peer = comms.peers[m]
-        if (ackReceived && peer != null && peer.linkActive) {
+        if (ackReceived) {
+            // ВАЖНО: проверка живости ведущего не должна зависеть от того, что запись peer
+            // существует и помечена linkActive — иначе заместитель «не замечает» пропажу ведущего.
+            val peer = comms.peer(m)
+            if (!peer.linkActive) {
+                peer.linkActive = true
+                peer.lastRecv = now
+            }
             if (now - peer.lastRecv > Const.LINK_TIMEOUT_MS) {
                 onMasterLost()
                 return
@@ -1107,6 +1175,11 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             becomeMaster(null, "отказ ведущего")
             return
         }
+        // роль могла ещё не прийти отдельным сообщением, но по нашей копии состояния мы — заместитель
+        if (world?.players?.get(selfId)?.role == NodeRole.DEPUTY) {
+            becomeMaster(null, "отказ ведущего (роль DEPUTY по копии состояния)")
+            return
+        }
         if (switchUnconfirmed) {
             finish("Потеряна связь и с заместителем ведущего — игра недоступна")
             return
@@ -1119,7 +1192,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             finish("Потеряна связь с ведущим, заместителя нет — сессия завершена")
             return
         }
-        switchMaster(dep)
+        switchMaster(dep, dep.endpoint!!)
     }
 
 
@@ -1168,6 +1241,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         steerSeq.clear()
         statusSeq.clear()
         statusWaiting = null
+        nextDeputyCheckAt = t + 1000
         for (p in members()) {
             val peer = comms.peer(p.endpoint!!)
             peer.id = p.id
@@ -1257,27 +1331,72 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
     }
 
 
+    /**
+     * Чит-кнопка (импульс, не переключатель): у всех ДРУГИХ змеек голова и хвост меняются местами,
+     * и змейка едет в противоположную сторону (хвост становится головой).
+     * Ведущий делает это сам; не-ведущий шлёт ведущему Steer с дополнительным полем CHEAT_FIELD
+     * (другие реализации ведущего его игнорируют; наш — исполняет).
+     */
     fun setCheat(on: Boolean) {
         guard("setCheat") {
-            if (cheatMode == on) return@guard
-            cheatMode = on
-            if (on) {
-                val w = world
-                if (w != null) {
-                    for (id in w.snakes.keys.toList()) {
-                        if (id == selfId) continue
-                        val s = w.snakes[id] ?: continue
-                        w.snakes[id] = Snake(id, s.cells, rightOf(s.direction))
-                    }
-                    if (role == NodeRole.MASTER && phase == Phase.ACTIVE) {
-                        bumpOrder(w)
-                        broadcastState()
-                    } else {
-                        publishView()
-                    }
+            if (!on) return@guard
+            if (phase != Phase.ACTIVE) return@guard
+            if (role == NodeRole.MASTER) {
+                masterApplyCheat(selfId)
+            } else {
+                val m = master
+                if (m == null || !ackReceived) {
+                    Log.w(tag, "ЧИТ: нет связи с ведущим — не отправлено")
                     return@guard
                 }
+                // Kind.ROLE: такие запросы не вытесняются новыми Steer (в т.ч. от автопилота) и не склеиваются как Ping
+                val seq = comms.sendReliable(m, Kind.ROLE) { setSteer(cheatSteerBuilder()) }
+                Log.i(tag, "ЧИТ: запрос seq=$seq отправлен ведущему $m; ждите в его логе строку 'ЧИТ:'")
+                env.message("Чит отправлен ведущему (сработает, только если ведущий запущен на этой же сборке)", false)
             }
+        }
+    }
+
+    private fun cheatSteerBuilder(): GameMessage.SteerMsg.Builder {
+        val f = com.google.protobuf.UnknownFieldSet.Field.newBuilder().addVarint(1L).build()
+        val u = com.google.protobuf.UnknownFieldSet.newBuilder().addField(CHEAT_FIELD, f).build()
+        return GameMessage.SteerMsg.newBuilder().setDirection(Dir.UP.proto).setUnknownFields(u)
+    }
+
+    /** Хвост становится головой: клетки в обратном порядке, направление — от шеи к новой голове. */
+    private fun reversedSnake(w: World, s: Snake): Snake {
+        if (s.cells.size < 2) return s
+        val cells = s.cells.reversed()
+        val head = cells[0]
+        val neck = cells[1]
+        val d = Dir.values().firstOrNull { w.neighbor(neck, it) == head } ?: return s
+        return Snake(s.playerId, cells, d)
+    }
+
+    private fun masterApplyCheat(exceptId: Int) {
+        val w = world ?: return
+        var n = 0
+        for (id in w.snakes.keys.toList()) {
+            if (id == exceptId) continue
+            val s = w.snakes[id] ?: continue
+            w.snakes[id] = reversedSnake(w, s)
+            steerDir.remove(id)
+            n++
+        }
+        Log.i(tag, "ЧИТ: развёрнуто змеек: $n (кроме #$exceptId)")
+        if (n > 0) {
+            bumpOrder(w)
+            broadcastState()
+        }
+    }
+
+    fun setAutopilotMode(mode: AutopilotMode) {
+        guard("setAutopilotMode") {
+            if (autopilotMode == mode) return@guard
+            autopilotMode = mode
+            autoMemory.reset()
+            Log.i(tag, "сценарий автопилота: ${mode.title}")
+            env.message("Сценарий автопилота: ${mode.title}", false)
             publishView()
         }
     }
@@ -1295,11 +1414,11 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         val enemy = HashMap(steerDir)
         enemy.remove(selfId)
         val t0 = System.nanoTime()
-        val ch = Autopilot.choose(w, selfId, enemy) ?: return
+        val ch = Autopilot.choose(w, selfId, enemy, autopilotMode, autoMemory) ?: return
         steerDir[selfId] = ch.dir
         Log.d(
             tag,
-            "автопилот: выбран ход ${ch.dir} риск=${"%.2f".format(ch.deathRisk)} оценка=${"%.1f".format(ch.score)} (${(System.nanoTime() - t0) / 1000} мкс)"
+            "автопилот[${autopilotMode.title}→${ch.mode.title}]: выбран ход ${ch.dir} риск=${"%.2f".format(ch.deathRisk)} оценка=${"%.1f".format(ch.score)} (${(System.nanoTime() - t0) / 1000} мкс)"
         )
     }
 
@@ -1311,10 +1430,10 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         val me = w.players[selfId] ?: return
         if (me.status == PlayerStatus.PLAYING && w.snakes[selfId] != null) {
             val t0 = System.nanoTime()
-            val ch = Autopilot.choose(w, selfId, null) ?: return
+            val ch = Autopilot.choose(w, selfId, null, autopilotMode, autoMemory) ?: return
             Log.d(
                 tag,
-                "автопилот: выбран ход ${ch.dir} риск=${"%.2f".format(ch.deathRisk)} оценка=${"%.1f".format(ch.score)} (${(System.nanoTime() - t0) / 1000} мкс)"
+                "автопилот[${autopilotMode.title}→${ch.mode.title}]: выбран ход ${ch.dir} риск=${"%.2f".format(ch.deathRisk)} оценка=${"%.1f".format(ch.score)} (${(System.nanoTime() - t0) / 1000} мкс)"
             )
             lastSteerSent = ch.dir
             lastSteerOrder = w.stateOrder

@@ -30,7 +30,8 @@ data class GameView(
     val canInviteRobot: Boolean,
     val robotInviting: Boolean,
     val autopilot: Boolean,
-    val cheat: Boolean
+    val cheat: Boolean,
+    val autopilotMode: AutopilotMode = AutopilotMode.EAT
 )
 
 data class GameRow(
