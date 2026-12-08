@@ -4,28 +4,91 @@ import java.io.PrintStream
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
+import java.lang.foreign.MemoryLayout
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
 
 internal interface OutputSink {
+    /** Никогда не блокирует вызывающий поток. Возвращает число принятых байт (0 — сейчас не готов). */
     fun tryWrite(data: ByteArray, offset: Int, length: Int): Int
+
+    /** Вызывается при остановке: дописать накопленное и вернуть состояние дескриптора. */
+    fun finish() {}
 }
 
-internal class StreamSink(private val stream: PrintStream) : OutputSink {
+/**
+ * Запасной вариант, когда нативный приёмник недоступен: запись в PrintStream (может блокироваться)
+ * выполняется в отдельном демон-потоке, а tryWrite лишь кладёт данные в ограниченную очередь.
+ */
+internal class ThreadedSink(private val stream: PrintStream) : OutputSink {
+    private val queue = LinkedBlockingQueue<ByteArray>(QUEUE_CAPACITY)
+    private val inFlight = AtomicInteger(0)
+
+    init {
+        Thread(::runWriter, "log-writer").apply { isDaemon = true }.start()
+    }
+
     override fun tryWrite(data: ByteArray, offset: Int, length: Int): Int {
-        stream.write(data, offset, length)
-        stream.flush()
-        return length
+        val count = minOf(length, NativeFdSink.CHUNK)
+        val chunk = data.copyOfRange(offset, offset + count)
+        inFlight.incrementAndGet()
+        if (queue.offer(chunk)) return count
+        inFlight.decrementAndGet()
+        return 0
+    }
+
+    override fun finish() {
+        val deadline = System.nanoTime() + FINISH_WAIT_NS
+        while (inFlight.get() > 0 && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(10)
+            } catch (_: InterruptedException) {
+                return
+            }
+        }
+    }
+
+    private fun runWriter() {
+        while (true) {
+            val chunk = try {
+                queue.take()
+            } catch (_: InterruptedException) {
+                return
+            }
+            try {
+                stream.write(chunk, 0, chunk.size)
+                stream.flush()
+            } catch (_: Exception) {
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+    }
+
+    private companion object {
+        const val QUEUE_CAPACITY = 256
+        const val FINISH_WAIT_NS = 1_000_000_000L
     }
 }
 
+/**
+ * Запись в файловый дескриптор без блокировки: на дескриптор выставляется O_NONBLOCK,
+ * EAGAIN из write() трактуется как «пока не готов». Флаг относится к открытому описанию файла
+ * и поэтому восстанавливается в finish().
+ */
 internal class NativeFdSink private constructor(
     private val fd: Int,
     private val poll: MethodHandle,
     private val write: MethodHandle,
+    private val fcntl: MethodHandle,
+    private val originalFlags: Int,
     private val pollFd: MemorySegment,
     private val buffer: MemorySegment,
+    private val callState: MemorySegment,
+    private val errnoOffset: Long,
 ) : OutputSink {
     override fun tryWrite(data: ByteArray, offset: Int, length: Int): Int {
         pollFd.set(ValueLayout.JAVA_INT, 0L, fd)
@@ -38,8 +101,17 @@ internal class NativeFdSink private constructor(
         if (revents and POLLOUT == 0) return 0
         val count = minOf(length, CHUNK)
         MemorySegment.copy(MemorySegment.ofArray(data), offset.toLong(), buffer, 0L, count.toLong())
-        val written = write.invokeWithArguments(fd, buffer, count.toLong()) as Long
-        return if (written < 0) length else written.toInt()
+        val written = write.invokeWithArguments(callState, fd, buffer, count.toLong()) as Long
+        if (written >= 0) return written.toInt()
+        val errno = callState.get(ValueLayout.JAVA_INT, errnoOffset)
+        return if (errno == EAGAIN || errno == EINTR) 0 else length
+    }
+
+    override fun finish() {
+        try {
+            fcntl.invokeWithArguments(fd, F_SETFL, originalFlags)
+        } catch (_: Throwable) {
+        }
     }
 
     companion object {
@@ -48,11 +120,19 @@ internal class NativeFdSink private constructor(
         private const val POLLERR = 0x0008
         private const val POLLHUP = 0x0010
         private const val POLLNVAL = 0x0020
+        private const val F_GETFL = 3
+        private const val F_SETFL = 4
+        private const val EINTR = 4
+
+        private val isMac = System.getProperty("os.name").lowercase().contains("mac")
+        private val O_NONBLOCK = if (isMac) 0x0004 else 0x0800
+        private val EAGAIN = if (isMac) 35 else 11
 
         fun create(fd: Int): NativeFdSink? {
             return try {
                 val linker = Linker.nativeLinker()
                 val lookup = linker.defaultLookup()
+                val capture = Linker.Option.captureCallState("errno")
                 val poll = linker.downcallHandle(
                     lookup.find("poll").orElseThrow(),
                     FunctionDescriptor.of(
@@ -70,9 +150,34 @@ internal class NativeFdSink private constructor(
                         ValueLayout.ADDRESS,
                         ValueLayout.JAVA_LONG,
                     ),
+                    capture,
                 )
+                val fcntl = linker.downcallHandle(
+                    lookup.find("fcntl").orElseThrow(),
+                    FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT,
+                    ),
+                    Linker.Option.firstVariadicArg(2),
+                )
+                val flags = fcntl.invokeWithArguments(fd, F_GETFL, 0) as Int
+                if (flags < 0) return null
+                if (flags and O_NONBLOCK == 0) {
+                    val rc = fcntl.invokeWithArguments(fd, F_SETFL, flags or O_NONBLOCK) as Int
+                    if (rc < 0) return null
+                }
                 val arena = Arena.global()
-                NativeFdSink(fd, poll, write, arena.allocate(8L, 4L), arena.allocate(CHUNK.toLong(), 1L))
+                val stateLayout = Linker.Option.captureStateLayout()
+                val errnoOffset = stateLayout.byteOffset(MemoryLayout.PathElement.groupElement("errno"))
+                NativeFdSink(
+                    fd, poll, write, fcntl, flags,
+                    arena.allocate(8L, 4L),
+                    arena.allocate(CHUNK.toLong(), 1L),
+                    arena.allocate(stateLayout),
+                    errnoOffset,
+                )
             } catch (_: Throwable) {
                 null
             }
@@ -115,6 +220,8 @@ internal class AsyncOutput(private val sink: OutputSink) {
             offset = 0
         }
     }
+
+    fun finish() = sink.finish()
 
     fun hasPending(): Boolean = lines.isNotEmpty()
 

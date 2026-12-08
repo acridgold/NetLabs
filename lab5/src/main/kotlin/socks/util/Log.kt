@@ -8,8 +8,8 @@ internal object Log {
 
     private val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     private val color = System.console()?.isTerminal == true
-    private val out = AsyncOutput(NativeFdSink.create(1) ?: StreamSink(System.out))
-    private val err = AsyncOutput(NativeFdSink.create(2) ?: StreamSink(System.err))
+    private val out = AsyncOutput(NativeFdSink.create(1) ?: ThreadedSink(System.out))
+    private val err = AsyncOutput(NativeFdSink.create(2) ?: ThreadedSink(System.err))
     private var scheduler: ((Long, () -> Unit) -> Unit)? = null
     private var retryScheduled = false
 
@@ -20,6 +20,13 @@ internal object Log {
     fun flush() {
         out.drain()
         err.drain()
+    }
+
+    /** Финальный сброс при остановке: дописывает очереди и возвращает состояние дескрипторов. */
+    fun shutdown() {
+        flush()
+        out.finish()
+        err.finish()
     }
 
     private fun ts(): String = LocalDateTime.now().format(fmt)

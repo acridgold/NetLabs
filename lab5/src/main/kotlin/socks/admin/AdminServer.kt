@@ -31,12 +31,14 @@ internal class AdminServer(
     private val page: ByteArray = loadPage()
     private val startedMs = System.currentTimeMillis()
     private val allowedHosts = setOf("127.0.0.1:$port", "localhost:$port")
+    private lateinit var serverKey: SelectionKey
+    private var openConnections = 0
 
     fun start() {
         try {
             server.setOption(StandardSocketOptions.SO_REUSEADDR, true)
             server.bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port), 64)
-            loop.register(server, SelectionKey.OP_ACCEPT, AcceptHandler())
+            serverKey = loop.register(server, SelectionKey.OP_ACCEPT, AcceptHandler())
         } catch (e: IOException) {
             closeQuietly(server)
             throw e
@@ -50,14 +52,31 @@ internal class AdminServer(
         AdminServer::class.java.getResourceAsStream("/admin/index.html")?.use { it.readBytes() }
             ?: error("Не найден ресурс /admin/index.html")
 
+    private fun pauseAccepting() {
+        if (!serverKey.isValid) return
+        serverKey.interestOps(0)
+        loop.schedule(PAUSE_MS) {
+            if (serverKey.isValid) serverKey.interestOps(SelectionKey.OP_ACCEPT)
+        }
+    }
+
     private inner class AcceptHandler : ChannelHandler {
         override fun onReady(key: SelectionKey) {
-            while (true) {
+            var accepted = 0
+            while (accepted < MAX_ACCEPTS_PER_TICK) {
+                if (openConnections >= MAX_CONNECTIONS) {
+                    pauseAccepting()
+                    return
+                }
                 val ch = try {
                     server.accept()
-                } catch (_: IOException) {
-                    null
+                } catch (e: IOException) {
+                    // в том числе исчерпание файловых дескрипторов (EMFILE/ENFILE)
+                    Log.warn("Админ-панель: accept: $e, приём подключений приостановлен на $PAUSE_MS мс")
+                    pauseAccepting()
+                    return
                 } ?: return
+                accepted++
                 try {
                     HttpConnection(ch)
                 } catch (_: IOException) {
@@ -72,6 +91,11 @@ internal class AdminServer(
         private var out: ByteBuffer? = null
         private val key: SelectionKey = loop.register(ch, SelectionKey.OP_READ, this)
         private val timer: Timer = loop.schedule(10_000) { close() }
+        private var closed = false
+
+        init {
+            openConnections++
+        }
 
         override fun onReady(key: SelectionKey) {
             if (out == null && key.isReadable) {
@@ -115,6 +139,9 @@ internal class AdminServer(
         }
 
         private fun close() {
+            if (closed) return
+            closed = true
+            openConnections--
             timer.cancel()
             closeQuietly(ch)
         }
@@ -238,5 +265,8 @@ internal class AdminServer(
 
     private companion object {
         const val CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'"
+        const val MAX_ACCEPTS_PER_TICK = 16
+        const val MAX_CONNECTIONS = 64
+        const val PAUSE_MS = 200L
     }
 }

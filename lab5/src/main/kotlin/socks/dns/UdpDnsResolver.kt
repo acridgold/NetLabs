@@ -113,6 +113,8 @@ class UdpDnsResolver(
 
             val answer = DnsCodec.parseResponse(bytes) ?: continue
             val q = pending[answer.id] ?: continue
+            // Запрос ещё ни разу не был отправлен (отправка отложена) — ответ не может быть легитимным.
+            if (q.attempts == 0) continue
             if (answer.question != q.name) continue
 
             pending.remove(q.id)

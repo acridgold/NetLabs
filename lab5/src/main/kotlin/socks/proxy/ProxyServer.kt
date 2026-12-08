@@ -38,7 +38,7 @@ class ProxyServer(private val config: ProxyConfig) {
             acceptor.close()
             admin?.close()
             sessions.toList().forEach { it.close() }
-            Log.flush()
+            Log.shutdown()
             loop.close()
         }
     }
