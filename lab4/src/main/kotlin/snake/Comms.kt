@@ -128,7 +128,11 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
                 peer.pending.remove(victim.seq)
                 Log.w("Comms", "очередь к $dest переполнена — отброшено ${victim.kind} seq=${victim.seq}")
             } else {
-                Log.w("Comms", "очередь к $dest переполнена управляющими операциями (${peer.pending.size})")
+                Log.w(
+                    "Comms",
+                    "очередь к $dest переполнена управляющими операциями (${peer.pending.size}) — $kind не отправлено"
+                )
+                return -1
             }
         }
         val seq = nextSeq()
@@ -138,11 +142,11 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
         val bytes = Codec.encode(msg)
         val p = Pending(msg, bytes, kind, now, now, if (expireAfterMs != null) now + expireAfterMs else Long.MAX_VALUE)
         peer.pending[seq] = p
-        val staleBelow = seq - (Const.DEDUP_WINDOW - 1)
+        val windowStart = seq - (Const.DEDUP_WINDOW - 1)
         val it2 = peer.pending.entries.iterator()
         while (it2.hasNext()) {
             val e = it2.next()
-            if (e.key <= staleBelow) {
+            if (e.key < windowStart) {
                 Log.w(
                     "Comms",
                     "прекращаем повтор ${e.value.kind} seq=${e.key} к $dest: вышел из окна (последний seq=$seq)"
@@ -156,8 +160,9 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
     }
 
 
-    fun sendAck(dest: Endpoint, seq: Long, receiverId: Int?) {
-        val msg = Codec.newMessage(seq, gameName, selfId, receiverId) { ack = GameMessage.AckMsg.getDefaultInstance() }
+    fun sendAck(dest: Endpoint, seq: Long, receiverId: Int?, senderId: Int? = null) {
+        val from = senderId ?: selfId
+        val msg = Codec.newMessage(seq, gameName, from, receiverId) { ack = GameMessage.AckMsg.getDefaultInstance() }
         val bytes = Codec.encode(msg)
         tx.send(dest, bytes)
         peers[dest]?.lastSent = clock()
@@ -245,6 +250,24 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
         val moved = ArrayList(src.pending.values)
         src.pending.clear()
         for (p in moved) {
+            if (dst.pending.size >= Const.MAX_PENDING_PER_PEER) {
+                val victim = dst.pending.values.firstOrNull {
+                    it.kind == Kind.PING || it.kind == Kind.STATE || it.kind == Kind.STEER
+                }
+                if (victim != null) {
+                    dst.pending.remove(victim.seq)
+                    Log.w(
+                        "Comms",
+                        "очередь к $to переполнена при переносе — отброшено ${victim.kind} seq=${victim.seq}"
+                    )
+                } else {
+                    Log.w(
+                        "Comms",
+                        "очередь к $to переполнена при переносе управляющими операциями — запрос ${p.kind} seq=${p.seq} отброшен"
+                    )
+                    continue
+                }
+            }
             val b = p.msg.toBuilder()
             if (newReceiverId != null) b.receiverId = newReceiverId else b.clearReceiverId()
             val m = b.build()

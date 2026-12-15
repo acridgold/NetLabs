@@ -867,10 +867,10 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         return rec
     }
 
-    private fun clientAck(src: Endpoint, msg: GameMessage, rec: EndpointRecord) {
+    private fun clientAck(src: Endpoint, msg: GameMessage, rec: EndpointRecord, senderId: Int? = null) {
         val to = if (masterId != 0) masterId else if (msg.hasSenderId()) msg.senderId else null
         rec.window.record(msg.msgSeq, Stored(to, null))
-        comms.sendAck(src, msg.msgSeq, to)
+        comms.sendAck(src, msg.msgSeq, to, senderId)
         comms.touchRecv(src)
     }
 
@@ -976,7 +976,11 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             }
             val mine =
                 st.players.playersList.firstOrNull { it.hasIpAddress() && it.port == env.tx.localPort && it.ipAddress in localIps }
-            if (mine != null && mine.id != earlyId) {
+            if (mine == null) {
+                Log.w(tag, "ранний State: наш endpoint не найден среди участников — игнор")
+                return
+            }
+            if (mine.id != earlyId) {
                 Log.w(tag, "ранний State: наш endpoint в players у #${mine.id}, а receiver_id=$earlyId — игнор")
                 return
             }
@@ -988,7 +992,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             val b = buffered
             if (b == null || st.stateOrder > b.state.stateOrder) buffered = BufferedState(src, st)
             Log.d(tag, "State order=${st.stateOrder} получен до ACK/конфига — сохранён в буфере (макс. order)")
-            clientAck(src, msg, rec)
+            clientAck(src, msg, rec, earlyId.takeIf { it != 0 })
             return
         }
         val cur = world
@@ -1114,6 +1118,10 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                     config = cand.config
                     attemptStart = now
                     recovering = false
+                    tentativeId = 0
+                    buffered = null
+                    readyAt = 0
+                    nextConfigDiscover = 0
                 } else if (now - recoverStart > Const.REJOIN_SEARCH_MS) {
                     finish("Не удалось присоединиться к игре '$gameName': ведущий не отвечает (JOIN не дошёл или не получен ACK). Проверьте файрвол на машине ведущего: UDP-порт игры должен быть открыт.")
                 }
@@ -1212,6 +1220,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         // наши неподтверждённые запросы к старому ведущему: Steer применяем локально, остальное отбрасываем
         val oldPeer = oldEp?.let { comms.peers[it] }
         val ownSteer = oldPeer?.pending?.values?.filter { it.kind == Kind.STEER }?.maxByOrNull { it.seq }
+        val ownStatus = oldPeer?.pending?.values?.filter { it.kind == Kind.STATUS }?.maxByOrNull { it.seq }
         oldPeer?.pending?.values?.forEach {
             Log.i(
                 tag,
@@ -1254,6 +1263,20 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
             val d = Dir.fromProto(ownSteer.msg.steer.direction)
             val s = w.snakes[selfId]
             if (s != null && !w.isUTurn(s, d)) steerDir[selfId] = d
+        }
+        if (ownStatus != null) {
+            val req = ownStatus.msg.playerStatusChange.status
+            if (req == PlayerStatus.VIEWING) {
+                w.removeSnake(selfId)
+                steerDir.remove(selfId)
+                me.status = PlayerStatus.VIEWING
+            } else if (req == PlayerStatus.PLAYING && me.status != PlayerStatus.PLAYING) {
+                val sp = w.findSpawn()
+                if (sp != null) {
+                    w.placeSnake(selfId, sp)
+                    me.status = PlayerStatus.PLAYING
+                }
+            }
         }
         w.refillFood()
         val dep = ensureDeputy()
