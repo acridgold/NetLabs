@@ -122,11 +122,14 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
             }
         }
         if (peer.pending.size >= Const.MAX_PENDING_PER_PEER) {
-            val victim =
-                peer.pending.values.firstOrNull { it.kind == Kind.PING || it.kind == Kind.STATE || it.kind == Kind.STEER }
+            // Steer жертвой не является: его может заменить только более новая команда поворота (заменена выше)
+            val periodic = kind == Kind.PING || kind == Kind.STATE
+            val victim = peer.pending.values.firstOrNull { it.kind == Kind.PING || it.kind == Kind.STATE }
+                ?: if (periodic) null
+                else peer.pending.entries.filter { it.value.kind != Kind.STEER }.minByOrNull { it.key }?.value
             if (victim != null) {
                 peer.pending.remove(victim.seq)
-                Log.w("Comms", "очередь к $dest переполнена — отброшено ${victim.kind} seq=${victim.seq}")
+                Log.w("Comms", "очередь к $dest переполнена — отброшено ${victim.kind} seq=${victim.seq} ради $kind")
             } else {
                 Log.w(
                     "Comms",
@@ -251,8 +254,9 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
         src.pending.clear()
         for (p in moved) {
             if (dst.pending.size >= Const.MAX_PENDING_PER_PEER) {
+                // Steer не удаляем: заменять его может только новая команда поворота
                 val victim = dst.pending.values.firstOrNull {
-                    it.kind == Kind.PING || it.kind == Kind.STATE || it.kind == Kind.STEER
+                    it.kind == Kind.PING || it.kind == Kind.STATE
                 }
                 if (victim != null) {
                     dst.pending.remove(victim.seq)
