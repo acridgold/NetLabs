@@ -1219,9 +1219,10 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         )
         // наши неподтверждённые запросы к старому ведущему: Steer применяем локально, остальное отбрасываем
         val oldPeer = oldEp?.let { comms.peers[it] }
-        val ownSteer = oldPeer?.pending?.values?.filter { it.kind == Kind.STEER }?.maxByOrNull { it.seq }
-        val ownStatus = oldPeer?.pending?.values?.filter { it.kind == Kind.STATUS }?.maxByOrNull { it.seq }
-        oldPeer?.pending?.values?.forEach {
+        val ownUnacked = oldPeer?.unacked() ?: emptyList()
+        val ownSteer = ownUnacked.filter { it.kind == Kind.STEER }.maxByOrNull { it.seq }
+        val ownStatus = ownUnacked.filter { it.kind == Kind.STATUS }.maxByOrNull { it.seq }
+        ownUnacked.forEach {
             Log.i(
                 tag,
                 "неподтверждённый запрос ${it.kind} seq=${it.seq} к старому ведущему отбрасывается"
@@ -1557,7 +1558,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
                 phase = Phase.LEAVING
                 leaveDeadline = now() + Const.LINK_TIMEOUT_MS
                 val peer = comms.peer(m)
-                peer.pending.clear()
+                peer.clearQueues()
                 comms.sendReliable(m, Kind.LEAVE) { setLeave(GameMessage.LeaveMsg.getDefaultInstance()) }
                 publishView()
             }
@@ -1578,7 +1579,7 @@ class Session(private val env: SessionEnv, val gameName: String, val playerName:
         phase = Phase.LEAVING
         leaveDeadline = now() + Const.LINK_TIMEOUT_MS
         handoverDeputy = dep
-        for (m in members()) comms.peers[m.endpoint!!]?.pending?.clear()
+        for (m in members()) comms.peers[m.endpoint!!]?.clearQueues()
         Log.i(
             tag,
             "выходим как MASTER: передаём актуальное состояние #${w.stateOrder} заместителю #${dep.id}, затем управление"

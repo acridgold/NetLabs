@@ -58,7 +58,19 @@ class Peer(val ep: Endpoint) {
     var lastRecv = 0L
     var linkActive = false
     var maxReliableSeq = -1L
+
+    /** Окно отправки: переданы и ждут ACK; не больше [Const.MAX_PENDING_PER_PEER]. */
     val pending = LinkedHashMap<Long, Pending>()
+
+    /** Ждут места в окне отправки и ещё не передавались; уходят в [pending] по мере подтверждений. */
+    val backlog = LinkedHashMap<Long, Pending>()
+
+    fun unacked(): List<Pending> = pending.values + backlog.values
+
+    fun clearQueues() {
+        pending.clear()
+        backlog.clear()
+    }
 }
 
 class SeqExhausted : Exception("исчерпан счётчик msg_seq")
@@ -112,29 +124,25 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
         val now = clock()
         if (kind == Kind.PING && peer.pending.values.any { it.kind == Kind.PING }) return -1
         if (kind == Kind.STEER || kind == Kind.STATE) {
-            val it = peer.pending.entries.iterator()
-            while (it.hasNext()) {
-                val e = it.next()
-                if (e.value.kind == kind) {
-                    Log.t("Comms", "заменяем устаревшее ${kind} seq=${e.key} для $dest")
-                    it.remove()
+            for (queue in arrayOf(peer.pending, peer.backlog)) {
+                val it = queue.entries.iterator()
+                while (it.hasNext()) {
+                    val e = it.next()
+                    if (e.value.kind == kind) {
+                        Log.t("Comms", "заменяем устаревшее ${kind} seq=${e.key} для $dest")
+                        it.remove()
+                    }
                 }
             }
         }
         if (peer.pending.size >= Const.MAX_PENDING_PER_PEER) {
-            // Steer жертвой не является: его может заменить только более новая команда поворота (заменена выше)
-            val periodic = kind == Kind.PING || kind == Kind.STATE
-            val victim = peer.pending.values.firstOrNull { it.kind == Kind.PING || it.kind == Kind.STATE }
-                ?: if (periodic) null
-                else peer.pending.entries.filter { it.value.kind != Kind.STEER }.minByOrNull { it.key }?.value
-            if (victim != null) {
-                peer.pending.remove(victim.seq)
-                Log.w("Comms", "очередь к $dest переполнена — отброшено ${victim.kind} seq=${victim.seq} ради $kind")
-            } else {
-                Log.w(
-                    "Comms",
-                    "очередь к $dest переполнена управляющими операциями (${peer.pending.size}) — $kind не отправлено"
-                )
+            // Окно отправки занято. Уступить место может только Ping (операции он не несёт).
+            // Остальное не вытесняется и не отбрасывается: новое сообщение ждёт в backlog, пока ACK освободит место.
+            val ping = peer.pending.values.firstOrNull { it.kind == Kind.PING }
+            if (ping != null) {
+                peer.pending.remove(ping.seq)
+                Log.d("Comms", "окно отправки к $dest занято — Ping seq=${ping.seq} уступает место $kind")
+            } else if (kind == Kind.PING) {
                 return -1
             }
         }
@@ -144,22 +152,42 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
         )
         val bytes = Codec.encode(msg)
         val p = Pending(msg, bytes, kind, now, now, if (expireAfterMs != null) now + expireAfterMs else Long.MAX_VALUE)
-        peer.pending[seq] = p
+        peer.backlog[seq] = p
         val windowStart = seq - (Const.DEDUP_WINDOW - 1)
-        val it2 = peer.pending.entries.iterator()
-        while (it2.hasNext()) {
-            val e = it2.next()
-            if (e.key < windowStart) {
-                Log.w(
-                    "Comms",
-                    "прекращаем повтор ${e.value.kind} seq=${e.key} к $dest: вышел из окна (последний seq=$seq)"
-                )
-                it2.remove()
+        for (queue in arrayOf(peer.pending, peer.backlog)) {
+            val it2 = queue.entries.iterator()
+            while (it2.hasNext()) {
+                val e = it2.next()
+                if (e.key < windowStart) {
+                    Log.w(
+                        "Comms",
+                        "прекращаем повтор ${e.value.kind} seq=${e.key} к $dest: вышел из окна (последний seq=$seq)"
+                    )
+                    it2.remove()
+                }
             }
         }
         if (seq > peer.maxReliableSeq) peer.maxReliableSeq = seq
-        transmit(peer, bytes, msg, false)
+        promote(peer, now)
+        if (peer.backlog.containsKey(seq)) {
+            Log.w(
+                "Comms",
+                "окно отправки к $dest занято (${peer.pending.size}) — $kind seq=$seq ждёт подтверждений (в ожидании: ${peer.backlog.size})"
+            )
+        }
         return seq
+    }
+
+    /** Передаёт ожидающие сообщения в порядке постановки, пока в окне отправки есть место. */
+    private fun promote(peer: Peer, now: Long) {
+        val it = peer.backlog.values.iterator()
+        while (peer.pending.size < Const.MAX_PENDING_PER_PEER && it.hasNext()) {
+            val p = it.next()
+            it.remove()
+            p.lastSent = now
+            peer.pending[p.seq] = p
+            transmit(peer, p.bytes, p.msg, false)
+        }
     }
 
 
@@ -199,10 +227,12 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
 
     // ------------------------------------------------------------ приём подтверждений
 
-    fun pendingOf(src: Endpoint, seq: Long): Pending? = peers[src]?.pending?.get(seq)
+    fun pendingOf(src: Endpoint, seq: Long): Pending? = peers[src]?.let { it.pending[seq] ?: it.backlog[seq] }
 
     fun removePending(src: Endpoint, seq: Long) {
-        peers[src]?.pending?.remove(seq)
+        val peer = peers[src] ?: return
+        if (peer.pending.remove(seq) != null) promote(peer, clock())
+        else peer.backlog.remove(seq)
     }
 
     fun touchRecv(ep: Endpoint) {
@@ -213,7 +243,7 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
 
     fun retransmitTick(now: Long) {
         for (peer in peers.values) {
-            if (peer.pending.isEmpty()) continue
+            if (peer.pending.isEmpty() && peer.backlog.isEmpty()) continue
             val snapshot = ArrayList(peer.pending.values)
             for (p in snapshot) {
                 if (p.expireAt <= now) {
@@ -226,6 +256,15 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
                     transmit(peer, p.bytes, p.msg, true)
                 }
             }
+            val waiting = peer.backlog.values.iterator()
+            while (waiting.hasNext()) {
+                val p = waiting.next()
+                if (p.expireAt <= now) {
+                    waiting.remove()
+                    Log.d("Comms", "срок ${p.kind} seq=${p.seq} к ${peer.ep} истёк до отправки")
+                }
+            }
+            promote(peer, now)
         }
     }
 
@@ -243,42 +282,42 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
 
     fun dropPeer(ep: Endpoint) {
         val p = peers.remove(ep)
-        if (p != null) Log.d("Comms", "сосед $ep удалён, отброшено неподтверждённых: ${p.pending.size}")
+        if (p != null) {
+            Log.d("Comms", "сосед $ep удалён, отброшено неподтверждённых: ${p.pending.size + p.backlog.size}")
+        }
     }
 
 
     fun movePending(from: Endpoint, to: Endpoint, newReceiverId: Int?) {
         val src = peers[from] ?: return
         val dst = peer(to)
-        val moved = ArrayList(src.pending.values)
-        src.pending.clear()
+        val moved = src.unacked()
+        src.clearQueues()
         for (p in moved) {
-            if (dst.pending.size >= Const.MAX_PENDING_PER_PEER) {
-                // Steer не удаляем: заменять его может только новая команда поворота
-                val victim = dst.pending.values.firstOrNull {
-                    it.kind == Kind.PING || it.kind == Kind.STATE
+            if (dst.backlog.isEmpty() && dst.pending.size >= Const.MAX_PENDING_PER_PEER) {
+                val ping = dst.pending.values.firstOrNull { it.kind == Kind.PING }
+                if (ping != null) {
+                    dst.pending.remove(ping.seq)
+                    Log.d("Comms", "окно отправки к $to занято при переносе — Ping seq=${ping.seq} уступает место")
                 }
-                if (victim != null) {
-                    dst.pending.remove(victim.seq)
-                    Log.w(
-                        "Comms",
-                        "очередь к $to переполнена при переносе — отброшено ${victim.kind} seq=${victim.seq}"
-                    )
-                } else {
-                    Log.w(
-                        "Comms",
-                        "очередь к $to переполнена при переносе управляющими операциями — запрос ${p.kind} seq=${p.seq} отброшен"
-                    )
-                    continue
-                }
+            }
+            // Места в окне нет: перенесённый запрос не отбрасывается, а ждёт подтверждений в backlog.
+            val wait = dst.backlog.isNotEmpty() || dst.pending.size >= Const.MAX_PENDING_PER_PEER
+            if (wait && p.kind == Kind.PING) {
+                Log.d("Comms", "окно отправки к $to занято при переносе — Ping seq=${p.seq} не переносится")
+                continue
             }
             val b = p.msg.toBuilder()
             if (newReceiverId != null) b.receiverId = newReceiverId else b.clearReceiverId()
             val m = b.build()
             val np = Pending(m, Codec.encode(m), p.kind, p.firstSent, 0L, p.expireAt)
-            dst.pending[p.seq] = np
+            if (wait) dst.backlog[p.seq] = np else dst.pending[p.seq] = np
             if (p.seq > dst.maxReliableSeq) dst.maxReliableSeq = p.seq
-            Log.i("Comms", "запрос ${p.kind} seq=${p.seq} перенесён $from -> $to (receiver_id=$newReceiverId)")
+            Log.i(
+                "Comms",
+                "запрос ${p.kind} seq=${p.seq} перенесён $from -> $to (receiver_id=$newReceiverId)" +
+                        if (wait) ", ждёт места в окне отправки" else ""
+            )
         }
     }
 
@@ -287,7 +326,7 @@ class Comms(private val tx: Transport, private val clock: () -> Long) {
         val it = peers.entries.iterator()
         while (it.hasNext()) {
             val p = it.next().value
-            if (!p.linkActive && p.pending.isEmpty() && now - p.lastSent > 5000) it.remove()
+            if (!p.linkActive && p.pending.isEmpty() && p.backlog.isEmpty() && now - p.lastSent > 5000) it.remove()
         }
     }
 }
